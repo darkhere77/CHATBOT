@@ -1,0 +1,726 @@
+import React, { useEffect, useState } from "react";
+import { RobotMentor } from "./components/RobotMentor";
+import { StudyStudio } from "./components/StudyStudio";
+import { VoiceAssessmentView } from "./components/VoiceAssessmentView";
+import { WelcomeView } from "./components/WelcomeView";
+import { STREAM_LIST, STREAMS } from "./data/streams";
+import {
+  AppView,
+  HistoryEntry,
+  NotificationItem,
+  StreamId,
+  StudioTab,
+  StudySource,
+} from "./types/study";
+
+const STORAGE_KEYS = {
+  stream: "atelier_active_stream_v1",
+  history: "atelier_study_history_v1",
+  bookmarks: "atelier_bookmarked_prompts_v1",
+  darkMode: "atelier_dark_mode_v1",
+  streak: "atelier_streak_days_v1",
+};
+
+const DEFAULT_HISTORY: HistoryEntry[] = [
+  {
+    id: "h-1",
+    title: "Thermodynamics oral quiz",
+    streamId: "science",
+    kind: "voice",
+    meta: "29 Dec · 18 min",
+    createdAt: "2026-12-29T10:00:00Z",
+  },
+  {
+    id: "h-2",
+    title: "Game theory & chess payoffs",
+    streamId: "commerce",
+    kind: "tutor",
+    meta: "28 Dec · 24 min",
+    createdAt: "2026-12-28T15:30:00Z",
+  },
+  {
+    id: "h-3",
+    title: "Graph traversal line sketches",
+    streamId: "coding",
+    kind: "guide",
+    meta: "27 Dec · 15 min",
+    createdAt: "2026-12-27T11:20:00Z",
+  },
+];
+
+const DEFAULT_NOTIFICATIONS: NotificationItem[] = [
+  {
+    id: "n-1",
+    title: "Daily oral review ready",
+    detail: "Practice your 60-second thermodynamics entropy explanation in Voice Drill.",
+    time: "Today",
+    read: false,
+  },
+  {
+    id: "n-2",
+    title: "Upload your own lecture PDF",
+    detail: "Drop PDFs, markdown notes, or whiteboard photos in Study Studio for instant topic extraction.",
+    time: "Tip",
+    read: false,
+  },
+];
+
+function makeStarterSource(streamId: StreamId): StudySource {
+  const s = STREAMS[streamId];
+  return {
+    id: `starter-${streamId}`,
+    title: s.starterTitle,
+    streamId,
+    summary: s.starterSummary,
+    extractedText: s.starterText,
+    topics: s.starterTopics,
+    isCustomUpload: false,
+    uploadedAt: new Date().toISOString(),
+  };
+}
+
+function getHistoryIcon(kind: HistoryEntry["kind"]): string {
+  switch (kind) {
+    case "voice":
+      return "graphic_eq";
+    case "tutor":
+      return "chat_bubble";
+    case "quiz":
+      return "quiz";
+    case "flashcards":
+      return "style";
+    case "document":
+      return "upload_file";
+    default:
+      return "edit_note";
+  }
+}
+
+export default function App() {
+  const [view, setView] = useState<AppView>("workspace");
+  const [activeStream, setActiveStream] = useState<StreamId>(() => {
+    const saved = localStorage.getItem(STORAGE_KEYS.stream);
+    return saved && saved in STREAMS ? (saved as StreamId) : "science";
+  });
+  const [studioTab, setStudioTab] = useState<StudioTab>("tutor");
+  const [activeSource, setActiveSource] = useState<StudySource>(() => {
+    const saved = localStorage.getItem(STORAGE_KEYS.stream);
+    const id = saved && saved in STREAMS ? (saved as StreamId) : "science";
+    return makeStarterSource(id);
+  });
+
+  const [history, setHistory] = useState<HistoryEntry[]>(() => {
+    try {
+      const raw = localStorage.getItem(STORAGE_KEYS.history);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed) && parsed.length > 0) return parsed;
+      }
+    } catch {
+      // ignore storage errors
+    }
+    return DEFAULT_HISTORY;
+  });
+
+  const [bookmarkedPrompts, setBookmarkedPrompts] = useState<string[]>(() => {
+    try {
+      const raw = localStorage.getItem(STORAGE_KEYS.bookmarks);
+      return raw ? JSON.parse(raw) : [];
+    } catch {
+      return [];
+    }
+  });
+
+  const [streakDays, setStreakDays] = useState<number>(() => {
+    const raw = localStorage.getItem(STORAGE_KEYS.streak);
+    const num = raw ? Number(raw) : 12;
+    return Number.isFinite(num) && num > 0 ? num : 12;
+  });
+
+  const [darkMode, setDarkMode] = useState<boolean>(() => {
+    return localStorage.getItem(STORAGE_KEYS.darkMode) === "true";
+  });
+
+  const [notifications, setNotifications] = useState<NotificationItem[]>(DEFAULT_NOTIFICATIONS);
+  const [openDrawer, setOpenDrawer] = useState<"streak" | "notifications" | null>(null);
+  const [bubbleOverride, setBubbleOverride] = useState<string | null>(null);
+  const [avatarFailed, setAvatarFailed] = useState(false);
+  const [streamArtFailed, setStreamArtFailed] = useState(false);
+
+  useEffect(() => {
+    document.documentElement.classList.toggle("dark", darkMode);
+    localStorage.setItem(STORAGE_KEYS.darkMode, String(darkMode));
+  }, [darkMode]);
+
+  useEffect(() => {
+    localStorage.setItem(STORAGE_KEYS.stream, activeStream);
+  }, [activeStream]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_KEYS.history, JSON.stringify(history.slice(0, 12)));
+    } catch {
+      // ignore
+    }
+  }, [history]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_KEYS.bookmarks, JSON.stringify(bookmarkedPrompts));
+    } catch {
+      // ignore
+    }
+  }, [bookmarkedPrompts]);
+
+  const currentStream = STREAMS[activeStream];
+  const unreadCount = notifications.filter((n) => !n.read).length;
+
+  const handleSelectStream = (id: StreamId) => {
+    setActiveStream(id);
+    setStreamArtFailed(false);
+    setBubbleOverride(`Switched to ${STREAMS[id].name}!`);
+    if (!activeSource.isCustomUpload) {
+      setActiveSource(makeStarterSource(id));
+    }
+  };
+
+  const recordHistory = (
+    title: string,
+    kind: HistoryEntry["kind"],
+    meta: string,
+    streamId: StreamId = activeStream
+  ) => {
+    const entry: HistoryEntry = {
+      id: `hist-${Date.now()}`,
+      title,
+      streamId,
+      kind,
+      meta,
+      createdAt: new Date().toISOString(),
+    };
+    setHistory((prev) => [entry, ...prev].slice(0, 8));
+  };
+
+  const scrollToStudio = (tab?: StudioTab) => {
+    if (tab) setStudioTab(tab);
+    setView("workspace");
+    window.setTimeout(() => {
+      document.getElementById("study-studio")?.scrollIntoView({ behavior: "smooth" });
+    }, 60);
+  };
+
+  const toggleBookmarkPrompt = (prompt: string) => {
+    setBookmarkedPrompts((prev) =>
+      prev.includes(prompt) ? prev.filter((p) => p !== prompt) : [prompt, ...prev]
+    );
+  };
+
+  if (view === "welcome") {
+    return (
+      <WelcomeView
+        selectedStream={activeStream}
+        onSelectStream={handleSelectStream}
+        onContinue={() => setView("workspace")}
+      />
+    );
+  }
+
+  if (view === "voice") {
+    return (
+      <VoiceAssessmentView
+        activeStream={activeStream}
+        sourceText={activeSource.extractedText}
+        bookmarkedPrompts={bookmarkedPrompts}
+        onToggleBookmark={toggleBookmarkPrompt}
+        onChangeStream={handleSelectStream}
+        onBack={() => setView("workspace")}
+        onRecordHistory={(title, meta) => recordHistory(title, "voice", meta, activeStream)}
+      />
+    );
+  }
+
+  return (
+    <div className="min-h-screen flex flex-col bg-light-surface dark:bg-dark-surface text-light-on-surface dark:text-dark-on-surface">
+      {/* Top Editorial App Bar */}
+      <header className="border-b border-light-outline-variant dark:border-dark-outline-variant bg-light-surface-container-low dark:bg-dark-surface-container-low sticky top-0 z-30">
+        <div className="max-w-6xl mx-auto px-4 sm:px-6 py-3.5 flex items-center justify-between gap-4">
+          {/* Brand / Student Identity */}
+          <div className="flex items-center gap-3 shrink-0">
+            {!avatarFailed ? (
+              <img
+                src="/assets/atelier/avatar_mentor.png"
+                alt="Aarav Menon profile portrait"
+                referrerPolicy="no-referrer"
+                onError={() => setAvatarFailed(true)}
+                className="w-10 h-10 sm:w-11 sm:h-11 rounded-full object-cover border border-light-outline-variant dark:border-dark-outline-variant"
+              />
+            ) : (
+              <div className="w-10 h-10 sm:w-11 sm:h-11 rounded-full bg-light-primary-container text-light-on-primary-container flex items-center justify-center font-headline font-bold">
+                AM
+              </div>
+            )}
+            <div className="flex flex-col">
+              <span className="font-label text-[11px] font-semibold text-light-on-surface-variant dark:text-dark-on-surface-variant whitespace-nowrap">
+                Student Atelier
+              </span>
+              <span className="font-title text-sm sm:text-base font-semibold text-light-on-surface dark:text-dark-on-surface whitespace-nowrap">
+                Aarav Menon
+              </span>
+            </div>
+          </div>
+
+          {/* Primary Single-Line Navigation */}
+          <nav aria-label="Workspace views" className="hidden md:flex items-center gap-6">
+            <button
+              type="button"
+              onClick={() => window.scrollTo({ top: 0, behavior: "smooth" })}
+              className="font-label text-sm font-semibold text-light-on-surface dark:text-dark-on-surface hover:underline underline-offset-4 cursor-pointer whitespace-nowrap shrink-0"
+            >
+              Workspace
+            </button>
+            <button
+              type="button"
+              onClick={() => scrollToStudio("tutor")}
+              className="font-label text-sm font-semibold text-light-on-surface-variant dark:text-dark-on-surface-variant hover:text-light-on-surface dark:hover:text-dark-on-surface hover:underline underline-offset-4 cursor-pointer whitespace-nowrap shrink-0"
+            >
+              Study Studio
+            </button>
+            <button
+              type="button"
+              onClick={() => setView("voice")}
+              className="font-label text-sm font-semibold text-light-on-surface-variant dark:text-dark-on-surface-variant hover:text-light-on-surface dark:hover:text-dark-on-surface hover:underline underline-offset-4 cursor-pointer whitespace-nowrap shrink-0"
+            >
+              Voice Drill
+            </button>
+            <button
+              type="button"
+              onClick={() => setView("welcome")}
+              className="font-label text-sm font-semibold text-light-on-surface-variant dark:text-dark-on-surface-variant hover:text-light-on-surface dark:hover:text-dark-on-surface hover:underline underline-offset-4 cursor-pointer whitespace-nowrap shrink-0"
+            >
+              Onboarding
+            </button>
+          </nav>
+
+          {/* Actions: Streak, Theme, Notifications */}
+          <div className="flex items-center gap-2 shrink-0 relative">
+            <button
+              type="button"
+              onClick={() =>
+                setOpenDrawer((d) => (d === "streak" ? null : "streak"))
+              }
+              className="inline-flex items-center gap-1.5 rounded-full bg-light-primary-container text-light-on-primary-container px-3.5 py-2 font-label text-xs font-semibold transition-colors hover:bg-light-primary hover:text-light-on-primary cursor-pointer whitespace-nowrap"
+            >
+              <span className="material-symbols-outlined text-sm" aria-hidden="true">
+                auto_stories
+              </span>
+              <span className="tabular-nums">{streakDays}-Day Streak</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setDarkMode((d) => !d)}
+              aria-label={darkMode ? "Switch to light atelier theme" : "Switch to dark atelier theme"}
+              className="inline-flex items-center justify-center w-10 h-10 rounded-full bg-light-surface-container-lowest dark:bg-dark-surface-container border border-light-outline-variant dark:border-dark-outline-variant text-light-on-surface dark:text-dark-on-surface hover:bg-light-surface-container cursor-pointer"
+            >
+              <span className="material-symbols-outlined text-lg" aria-hidden="true">
+                {darkMode ? "light_mode" : "dark_mode"}
+              </span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() =>
+                setOpenDrawer((d) => (d === "notifications" ? null : "notifications"))
+              }
+              aria-label="Study notifications"
+              className="relative inline-flex items-center justify-center w-10 h-10 rounded-full bg-light-surface-container-lowest dark:bg-dark-surface-container border border-light-outline-variant dark:border-dark-outline-variant text-light-on-surface dark:text-dark-on-surface hover:bg-light-surface-container cursor-pointer"
+            >
+              <span className="material-symbols-outlined text-lg" aria-hidden="true">
+                notifications
+              </span>
+              {unreadCount > 0 && (
+                <span className="absolute -top-0.5 -right-0.5 w-4 h-4 rounded-full bg-light-primary text-light-on-primary text-[10px] font-mono font-bold flex items-center justify-center tabular-nums">
+                  {unreadCount}
+                </span>
+              )}
+            </button>
+
+            {/* Streak & Saved Prompts Popover */}
+            {openDrawer === "streak" && (
+              <div className="absolute right-0 top-12 w-80 rounded-xl bg-light-surface-container-lowest dark:bg-dark-surface-container border border-light-outline-variant dark:border-dark-outline-variant p-4 shadow-md z-40 space-y-3">
+                <div className="flex items-center justify-between">
+                  <h3 className="font-title text-sm font-bold">Study Momentum</h3>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const next = streakDays + 1;
+                      setStreakDays(next);
+                      localStorage.setItem(STORAGE_KEYS.streak, String(next));
+                    }}
+                    className="rounded-full bg-light-secondary-container text-light-on-secondary-container px-2.5 py-1 text-xs font-semibold cursor-pointer"
+                  >
+                    + Log Today
+                  </button>
+                </div>
+                <p className="text-xs text-light-on-surface-variant dark:text-dark-on-surface-variant">
+                  Current streak: <strong className="tabular-nums">{streakDays} days</strong>. Saved oral prompts: <strong className="tabular-nums">{bookmarkedPrompts.length}</strong>.
+                </p>
+                {bookmarkedPrompts.length > 0 && (
+                  <div className="space-y-1.5 max-h-40 overflow-y-auto pt-2 border-t border-light-outline-variant/50">
+                    <span className="font-mono text-[11px] text-light-on-surface-variant">
+                      SAVED PROMPTS
+                    </span>
+                    {bookmarkedPrompts.map((p, i) => (
+                      <div key={i} className="text-xs p-2 rounded-md bg-light-surface-container-low dark:bg-dark-surface-container-low">
+                        {p}
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* Notifications Popover */}
+            {openDrawer === "notifications" && (
+              <div className="absolute right-0 top-12 w-80 rounded-xl bg-light-surface-container-lowest dark:bg-dark-surface-container border border-light-outline-variant dark:border-dark-outline-variant p-4 shadow-md z-40 space-y-3">
+                <div className="flex items-center justify-between">
+                  <h3 className="font-title text-sm font-bold">Study Reminders</h3>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setNotifications((prev) => prev.map((n) => ({ ...n, read: true })))
+                    }
+                    className="text-xs font-semibold text-deep-mocha dark:text-dark-primary hover:underline cursor-pointer"
+                  >
+                    Mark all read
+                  </button>
+                </div>
+                <div className="space-y-2">
+                  {notifications.map((n) => (
+                    <div
+                      key={n.id}
+                      className={`p-2.5 rounded-lg border text-xs ${
+                        n.read
+                          ? "bg-light-surface-container-low/50 dark:bg-dark-surface-container-low border-light-outline-variant/50 opacity-75"
+                          : "bg-light-surface-container-low dark:bg-dark-surface-container-high border-light-outline-variant"
+                      }`}
+                    >
+                      <div className="flex items-center justify-between font-semibold mb-0.5">
+                        <span>{n.title}</span>
+                        <span className="font-mono text-[10px] text-light-on-surface-variant">
+                          {n.time}
+                        </span>
+                      </div>
+                      <p className="text-light-on-surface-variant dark:text-dark-on-surface-variant">
+                        {n.detail}
+                      </p>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+      </header>
+
+      {/* Main Content */}
+      <main className="flex-1 max-w-6xl w-full mx-auto px-4 sm:px-6 py-8 flex flex-col gap-10">
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-start">
+          {/* Left Column: Hero 3D Caricature Mentor + Primary Actions + Stream Picker */}
+          <div className="lg:col-span-7 flex flex-col gap-8">
+            {/* Hero Banner with 3D Caricature Mentor */}
+            <section className="rounded-xl bg-soft-beige dark:bg-dark-surface-container-high p-6 sm:p-8 relative overflow-hidden border border-deep-mocha/15">
+              {/* Subtle fine-line chess & calligraphic corner motif */}
+              <svg
+                className="pointer-events-none absolute -top-6 -right-6 w-44 h-44 text-deep-mocha/15 dark:text-dark-primary/15"
+                viewBox="0 0 160 160"
+                fill="none"
+                aria-hidden="true"
+              >
+                <path d="M20 140 C60 110, 90 40, 140 20" stroke="currentColor" strokeWidth="1.25" />
+                <path d="M40 150 C85 120, 105 55, 150 40" stroke="currentColor" strokeWidth="1" />
+                <rect x="108" y="18" width="16" height="16" stroke="currentColor" strokeWidth="1" />
+                <rect x="124" y="34" width="16" height="16" stroke="currentColor" strokeWidth="1" />
+                <circle cx="96" cy="48" r="10" stroke="currentColor" strokeWidth="1" />
+              </svg>
+
+              <div className="grid grid-cols-1 md:grid-cols-12 gap-6 items-center relative">
+                <div className="md:col-span-7 flex flex-col gap-4">
+                  <div className="inline-flex items-center gap-1.5 self-start rounded-full bg-light-surface-container-lowest dark:bg-dark-surface-container border border-light-outline-variant dark:border-dark-outline-variant px-3.5 py-1">
+                    <span className="material-symbols-outlined text-base text-deep-mocha dark:text-dark-primary" aria-hidden="true">
+                      psychology
+                    </span>
+                    <span className="font-label text-xs font-semibold text-light-on-surface dark:text-dark-on-surface">
+                      Atelier AI Mentor
+                    </span>
+                  </div>
+
+                  <h1 className="font-display text-3xl sm:text-[42px] leading-[1.15] font-bold text-light-on-surface dark:text-dark-on-surface text-balance">
+                    Meet your study mentor
+                  </h1>
+
+                  <p className="font-body text-sm sm:text-base leading-relaxed text-light-on-surface-variant dark:text-dark-on-surface-variant max-w-prose">
+                    Need help with today&apos;s concepts? Pick your study stream below or upload your lecture notes for guided Socratic tutoring, study guides, quizzes, and flashcards.
+                  </p>
+
+                  <div className="flex flex-wrap items-center gap-3 pt-1">
+                    <button
+                      type="button"
+                      onClick={() => scrollToStudio("tutor")}
+                      className="inline-flex items-center justify-center gap-2 rounded-full bg-light-primary-container text-light-on-primary-container px-6 py-2.5 font-label text-sm font-semibold transition-colors hover:bg-light-primary hover:text-light-on-primary active:scale-95 cursor-pointer whitespace-nowrap"
+                    >
+                      <span>Start Guided Session</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => setView("voice")}
+                      className="inline-flex items-center justify-center gap-2 rounded-full bg-light-surface-container-lowest dark:bg-dark-surface-container border border-light-outline-variant dark:border-dark-outline-variant text-light-on-surface dark:text-dark-on-surface px-5 py-2.5 font-label text-sm font-semibold transition-colors hover:bg-light-surface-container cursor-pointer whitespace-nowrap"
+                    >
+                      <span className="material-symbols-outlined text-base text-deep-mocha dark:text-dark-primary" aria-hidden="true">
+                        mic
+                      </span>
+                      <span>Ask by Voice</span>
+                    </button>
+                  </div>
+                </div>
+
+                <div className="md:col-span-5 flex justify-center md:justify-end">
+                  <RobotMentor
+                    variant="hero"
+                    externalBubbleText={bubbleOverride}
+                    onInteract={() => setBubbleOverride(null)}
+                    lines={[
+                      "Need our help now? Tap me!",
+                      "Ready to crack today's concepts?",
+                      "Pick a stream to switch my ink sketch!",
+                      "Try Ask by Voice for live oral drills.",
+                    ]}
+                  />
+                </div>
+              </div>
+            </section>
+
+            {/* Mentor Interaction Modes (Chat & Voice) */}
+            <section className="flex flex-col gap-4">
+              <div className="flex items-baseline justify-between">
+                <h2 className="font-headline text-2xl font-semibold text-light-on-surface dark:text-dark-on-surface">
+                  Choose how to learn
+                </h2>
+                <span className="font-mono text-xs text-light-on-surface-variant dark:text-dark-on-surface-variant">
+                  2 MODES READY
+                </span>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 items-stretch">
+                <button
+                  type="button"
+                  onClick={() => scrollToStudio("tutor")}
+                  className="text-left h-full rounded-xl bg-light-surface-container-low dark:bg-dark-surface-container-low border border-light-outline-variant dark:border-dark-outline-variant p-6 flex flex-col gap-3 transition-colors hover:bg-light-surface-container dark:hover:bg-dark-surface-container cursor-pointer"
+                >
+                  <div className="w-11 h-11 rounded-full bg-light-primary-container text-light-on-primary-container flex items-center justify-center">
+                    <span className="material-symbols-outlined text-xl" aria-hidden="true">
+                      chat_bubble
+                    </span>
+                  </div>
+                  <div className="flex flex-col gap-1">
+                    <h3 className="font-title text-lg font-semibold text-light-on-surface dark:text-dark-on-surface">
+                      Chat with Mentor
+                    </h3>
+                    <p className="font-body text-xs font-semibold text-deep-mocha dark:text-dark-primary">
+                      Visual step-by-step notes
+                    </p>
+                  </div>
+                  <p className="font-body text-sm text-light-on-surface-variant dark:text-dark-on-surface-variant leading-relaxed">
+                    Break down tough formulas, PDFs, and essays with Direct or Socratic coaching.
+                  </p>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setView("voice")}
+                  className="text-left h-full rounded-xl bg-light-surface-container dark:bg-dark-surface-container border border-light-outline-variant dark:border-dark-outline-variant p-6 flex flex-col gap-3 transition-colors hover:bg-light-surface-container-high dark:hover:bg-dark-surface-container-high cursor-pointer"
+                >
+                  <div className="w-11 h-11 rounded-full bg-warm-taupe text-light-on-primary flex items-center justify-center">
+                    <span className="material-symbols-outlined text-xl" aria-hidden="true">
+                      graphic_eq
+                    </span>
+                  </div>
+                  <div className="flex flex-col gap-1">
+                    <h3 className="font-title text-lg font-semibold text-light-on-surface dark:text-dark-on-surface">
+                      Talk with Mentor
+                    </h3>
+                    <p className="font-body text-xs font-semibold text-deep-mocha dark:text-dark-primary">
+                      Live voice assessment
+                    </p>
+                  </div>
+                  <p className="font-body text-sm text-light-on-surface-variant dark:text-dark-on-surface-variant leading-relaxed">
+                    Explain concepts aloud and get instant oral feedback against the 3-step rubric.
+                  </p>
+                </button>
+              </div>
+            </section>
+
+            {/* Study Streams Selector */}
+            <section className="flex flex-col gap-4">
+              <div className="flex items-baseline justify-between">
+                <h2 className="font-headline text-2xl font-semibold text-light-on-surface dark:text-dark-on-surface">
+                  Study streams
+                </h2>
+                <span className="font-mono text-xs text-light-on-surface-variant dark:text-dark-on-surface-variant">
+                  4 STREAMS
+                </span>
+              </div>
+
+              <div className="flex flex-wrap gap-2" role="tablist" aria-label="Study stream subjects">
+                {STREAM_LIST.map((s) => {
+                  const selected = s.id === activeStream;
+                  return (
+                    <button
+                      key={s.id}
+                      type="button"
+                      role="tab"
+                      aria-selected={selected}
+                      onClick={() => handleSelectStream(s.id)}
+                      className={`inline-flex items-center gap-2 rounded-full px-4 py-2 font-label text-xs font-semibold border transition-colors cursor-pointer whitespace-nowrap ${
+                        selected
+                          ? "bg-light-primary-container text-light-on-primary-container border-light-primary-container"
+                          : "bg-light-surface-container-low dark:bg-dark-surface-container border-light-outline-variant dark:border-dark-outline-variant text-light-on-surface dark:text-dark-on-surface hover:bg-light-surface-container"
+                      }`}
+                    >
+                      <span>{s.shortName}</span>
+                      <span className="font-mono text-[11px] opacity-80">{s.badge}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            </section>
+          </div>
+
+          {/* Right Column: Dynamic Stream Line-Art Showcase + Recent History */}
+          <aside className="lg:col-span-5 flex flex-col gap-8">
+            {/* Active Stream Line-Art & Caricature Card */}
+            <article className="rounded-xl bg-light-surface-container dark:bg-dark-surface-container border border-light-outline-variant dark:border-dark-outline-variant p-6 flex flex-col gap-4">
+              <header className="flex items-center justify-between gap-2">
+                <div className="flex flex-col">
+                  <span className="font-label text-xs font-semibold text-light-on-surface-variant dark:text-dark-on-surface-variant">
+                    Active Stream Motif
+                  </span>
+                  <h2 className="font-headline text-xl font-bold text-light-on-surface dark:text-dark-on-surface">
+                    {currentStream.name}
+                  </h2>
+                </div>
+                <span className="font-mono text-xs text-deep-mocha dark:text-dark-primary">
+                  {currentStream.badge}
+                </span>
+              </header>
+
+              <div className="rounded-lg bg-light-surface-container-lowest dark:bg-dark-surface-container-lowest border border-light-outline-variant dark:border-dark-outline-variant overflow-hidden aspect-[4/3] flex items-center justify-center p-4">
+                {!streamArtFailed ? (
+                  <img
+                    src={currentStream.image}
+                    alt={currentStream.alt}
+                    referrerPolicy="no-referrer"
+                    onError={() => setStreamArtFailed(true)}
+                    className="w-full h-full object-contain"
+                  />
+                ) : (
+                  <div className="flex flex-col items-center gap-2 text-light-on-surface-variant">
+                    <span className="material-symbols-outlined text-4xl">draw</span>
+                    <span className="font-label text-xs">{currentStream.name}</span>
+                  </div>
+                )}
+              </div>
+
+              <p className="font-body text-sm text-light-on-surface-variant dark:text-dark-on-surface-variant leading-relaxed">
+                {currentStream.description}
+              </p>
+
+              <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+                <span className="font-mono text-xs text-light-on-surface-variant dark:text-dark-on-surface-variant tabular-nums">
+                  {activeSource.topics.length} topics loaded
+                </span>
+                <button
+                  type="button"
+                  onClick={() => scrollToStudio("tutor")}
+                  className="inline-flex items-center gap-1.5 rounded-full bg-light-primary-container text-light-on-primary-container px-4 py-2 font-label text-xs font-semibold hover:bg-light-primary hover:text-light-on-primary transition-colors cursor-pointer whitespace-nowrap"
+                >
+                  <span>Open Stream Studio</span>
+                  <span className="material-symbols-outlined text-sm" aria-hidden="true">
+                    arrow_forward
+                  </span>
+                </button>
+              </div>
+            </article>
+
+            {/* Recent Study History */}
+            <section className="flex flex-col gap-3">
+              <div className="flex items-baseline justify-between">
+                <h2 className="font-headline text-xl font-bold text-light-on-surface dark:text-dark-on-surface">
+                  Recent history
+                </h2>
+                <span className="font-mono text-xs text-light-on-surface-variant dark:text-dark-on-surface-variant tabular-nums">
+                  {history.length} SESSIONS
+                </span>
+              </div>
+
+              <div className="flex flex-col gap-2.5">
+                {history.slice(0, 4).map((item) => (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => {
+                      handleSelectStream(item.streamId);
+                      if (item.kind === "voice") {
+                        setView("voice");
+                      } else if (item.kind === "quiz") {
+                        scrollToStudio("quiz");
+                      } else if (item.kind === "flashcards") {
+                        scrollToStudio("flashcards");
+                      } else if (item.kind === "guide") {
+                        scrollToStudio("guide");
+                      } else {
+                        scrollToStudio("tutor");
+                      }
+                    }}
+                    className="w-full text-left rounded-lg bg-light-surface-container-lowest dark:bg-dark-surface-container border border-light-outline-variant dark:border-dark-outline-variant p-3.5 flex items-center justify-between gap-3 transition-colors hover:bg-light-surface-container-low dark:hover:bg-dark-surface-container-high cursor-pointer"
+                  >
+                    <div className="flex items-center gap-3 min-w-0">
+                      <div className="w-9 h-9 rounded-full bg-soft-beige dark:bg-dark-surface-container-high text-deep-mocha dark:text-dark-primary flex items-center justify-center shrink-0">
+                        <span className="material-symbols-outlined text-lg" aria-hidden="true">
+                          {getHistoryIcon(item.kind)}
+                        </span>
+                      </div>
+                      <div className="flex flex-col min-w-0">
+                        <h3 className="font-title text-sm font-semibold text-light-on-surface dark:text-dark-on-surface truncate">
+                          {item.title}
+                        </h3>
+                        <span className="font-mono text-xs text-light-on-surface-variant dark:text-dark-on-surface-variant tabular-nums">
+                          {item.meta}
+                        </span>
+                      </div>
+                    </div>
+                    <span className="material-symbols-outlined text-light-on-surface-variant shrink-0" aria-hidden="true">
+                      chevron_right
+                    </span>
+                  </button>
+                ))}
+              </div>
+            </section>
+          </aside>
+        </div>
+
+        {/* Full Functional Study Studio Workbench */}
+        <StudyStudio
+          stream={currentStream}
+          source={activeSource}
+          activeTab={studioTab}
+          onChangeTab={setStudioTab}
+          onUpdateSource={setActiveSource}
+          onResetSource={() => setActiveSource(makeStarterSource(activeStream))}
+          onRecordHistory={(title, kind, meta) => recordHistory(title, kind, meta, activeStream)}
+        />
+      </main>
+    </div>
+  );
+}

@@ -1,0 +1,1244 @@
+import React, { useRef, useState } from "react";
+import {
+  FlashcardItem,
+  QuizDifficulty,
+  QuizQuestion,
+  StreamSpec,
+  StudioTab,
+  StudySource,
+  TutorMessage,
+  TutorMode,
+} from "../types/study";
+import { MarkdownView } from "./MarkdownView";
+
+interface StudyStudioProps {
+  stream: StreamSpec;
+  source: StudySource;
+  activeTab: StudioTab;
+  onChangeTab: (tab: StudioTab) => void;
+  onUpdateSource: (source: StudySource) => void;
+  onResetSource: () => void;
+  onRecordHistory: (
+    title: string,
+    kind: "tutor" | "quiz" | "guide" | "flashcards" | "document",
+    meta: string
+  ) => void;
+}
+
+function downloadFile(filename: string, content: string, mimeType: string) {
+  const blob = new Blob([content], { type: mimeType });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  URL.revokeObjectURL(url);
+}
+
+function readFileAsBase64(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const result = String(reader.result || "");
+      const idx = result.indexOf(",");
+      resolve(idx >= 0 ? result.slice(idx + 1) : result);
+    };
+    reader.onerror = () => reject(new Error("Could not read file."));
+    reader.readAsDataURL(file);
+  });
+}
+
+export const StudyStudio: React.FC<StudyStudioProps> = ({
+  stream,
+  source,
+  activeTab,
+  onChangeTab,
+  onUpdateSource,
+  onResetSource,
+  onRecordHistory,
+}) => {
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  // Topic selection & custom topic
+  const [selectedTopics, setSelectedTopics] = useState<string[]>([]);
+  const [customTopicInput, setCustomTopicInput] = useState("");
+  const [showPasteBox, setShowPasteBox] = useState(false);
+  const [pasteText, setPasteText] = useState("");
+  const [pasteTitle, setPasteTitle] = useState("");
+  const [ingesting, setIngesting] = useState(false);
+  const [ingestError, setIngestError] = useState<string | null>(null);
+
+  // Tutor Chat state
+  const [tutorMode, setTutorMode] = useState<TutorMode>("direct");
+  const [chatInput, setChatInput] = useState("");
+  const [messages, setMessages] = useState<TutorMessage[]>([]);
+  const [chatLoading, setChatLoading] = useState(false);
+  const [chatError, setChatError] = useState<string | null>(null);
+
+  // Study Guide state
+  const [guideMarkdown, setGuideMarkdown] = useState("");
+  const [guideLoading, setGuideLoading] = useState(false);
+  const [guideError, setGuideError] = useState<string | null>(null);
+
+  // Quiz state
+  const [quizCount, setQuizCount] = useState<number>(5);
+  const [quizDifficulty, setQuizDifficulty] = useState<QuizDifficulty>("Medium");
+  const [quizQuestions, setQuizQuestions] = useState<QuizQuestion[]>([]);
+  const [quizAnswers, setQuizAnswers] = useState<Record<string, number>>({});
+  const [quizSubmitted, setQuizSubmitted] = useState(false);
+  const [quizLoading, setQuizLoading] = useState(false);
+  const [quizError, setQuizError] = useState<string | null>(null);
+  const [remediation, setRemediation] = useState("");
+  const [remediating, setRemediating] = useState(false);
+
+  // Flashcards state
+  const [cardCount, setCardCount] = useState<number>(10);
+  const [flashcards, setFlashcards] = useState<FlashcardItem[]>([]);
+  const [cardIndex, setCardIndex] = useState(0);
+  const [cardFlipped, setCardFlipped] = useState(false);
+  const [showHint, setShowHint] = useState(false);
+  const [cardsLoading, setCardsLoading] = useState(false);
+  const [cardsError, setCardsError] = useState<string | null>(null);
+
+  const todayLabel = new Date().toLocaleDateString("en-GB", {
+    day: "2-digit",
+    month: "short",
+  });
+
+  const toggleTopic = (topic: string) => {
+    setSelectedTopics((prev) =>
+      prev.includes(topic) ? prev.filter((t) => t !== topic) : [...prev, topic]
+    );
+  };
+
+  const handleAddCustomTopic = (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleaned = customTopicInput.trim();
+    if (!cleaned) return;
+    if (!source.topics.includes(cleaned)) {
+      onUpdateSource({
+        ...source,
+        topics: [...source.topics, cleaned],
+      });
+    }
+    if (!selectedTopics.includes(cleaned)) {
+      setSelectedTopics((prev) => [...prev, cleaned]);
+    }
+    setCustomTopicInput("");
+  };
+
+  const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file) return;
+
+    setIngesting(true);
+    setIngestError(null);
+
+    try {
+      const lower = file.name.toLowerCase();
+      const isText =
+        file.type.startsWith("text/") ||
+        lower.endsWith(".txt") ||
+        lower.endsWith(".md") ||
+        lower.endsWith(".csv");
+
+      let payload: Record<string, unknown>;
+      if (isText) {
+        const textContent = await file.text();
+        payload = {
+          fileName: file.name,
+          mimeType: file.type || "text/plain",
+          textContent,
+          streamName: stream.name,
+        };
+      } else {
+        const base64Data = await readFileAsBase64(file);
+        const mimeType =
+          file.type || (lower.endsWith(".pdf") ? "application/pdf" : "image/png");
+        payload = {
+          fileName: file.name,
+          mimeType,
+          base64Data,
+          streamName: stream.name,
+        };
+      }
+
+      const res = await fetch("/api/ingest", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.error || "Document ingestion failed.");
+      }
+
+      const nextSource: StudySource = {
+        id: `doc-${Date.now()}`,
+        title: data.title || file.name,
+        streamId: stream.id,
+        summary: data.summary || "",
+        extractedText: data.extractedText || "",
+        topics: Array.isArray(data.topics) ? data.topics : [],
+        isCustomUpload: true,
+        uploadedAt: new Date().toISOString(),
+      };
+      onUpdateSource(nextSource);
+      setSelectedTopics([]);
+      onRecordHistory(
+        `Uploaded ${nextSource.title}`,
+        "document",
+        `${todayLabel} · ${nextSource.topics.length} topics`
+      );
+    } catch (err) {
+      setIngestError(err instanceof Error ? err.message : "Could not process document.");
+    } finally {
+      setIngesting(false);
+    }
+  };
+
+  const handleIngestPaste = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!pasteText.trim()) return;
+    setIngesting(true);
+    setIngestError(null);
+    try {
+      const res = await fetch("/api/ingest", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          fileName: pasteTitle.trim() || "Pasted Study Notes",
+          mimeType: "text/plain",
+          textContent: pasteText.trim(),
+          streamName: stream.name,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "Failed to analyze notes.");
+      const nextSource: StudySource = {
+        id: `paste-${Date.now()}`,
+        title: pasteTitle.trim() || data.title || "Custom Study Notes",
+        streamId: stream.id,
+        summary: data.summary || "",
+        extractedText: data.extractedText || pasteText.trim(),
+        topics: Array.isArray(data.topics) ? data.topics : [],
+        isCustomUpload: true,
+        uploadedAt: new Date().toISOString(),
+      };
+      onUpdateSource(nextSource);
+      setSelectedTopics([]);
+      setShowPasteBox(false);
+      setPasteText("");
+      setPasteTitle("");
+      onRecordHistory(
+        `Notes: ${nextSource.title}`,
+        "document",
+        `${todayLabel} · ${nextSource.topics.length} topics`
+      );
+    } catch (err) {
+      setIngestError(err instanceof Error ? err.message : "Could not process notes.");
+    } finally {
+      setIngesting(false);
+    }
+  };
+
+  // --- Tutor Chat ---
+  const sendTutorQuestion = async (rawQuestion: string) => {
+    const q = rawQuestion.trim();
+    if (!q || chatLoading) return;
+    setChatError(null);
+
+    const userMsg: TutorMessage = {
+      id: `u-${Date.now()}`,
+      role: "user",
+      content: q,
+      mode: tutorMode,
+      timestamp: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
+    };
+
+    const nextHistory = [...messages, userMsg];
+    setMessages(nextHistory);
+    setChatInput("");
+    setChatLoading(true);
+
+    try {
+      const res = await fetch("/api/tutor/chat", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          question: q,
+          mode: tutorMode,
+          streamTitle: stream.name,
+          sourceText: source.extractedText,
+          selectedTopics,
+          history: messages.map((m) => ({ role: m.role, content: m.content })),
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "Mentor response failed.");
+
+      const assistantMsg: TutorMessage = {
+        id: `a-${Date.now()}`,
+        role: "assistant",
+        content: data.reply || "",
+        mode: tutorMode,
+        timestamp: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
+      };
+      setMessages([...nextHistory, assistantMsg]);
+
+      if (messages.length === 0) {
+        onRecordHistory(
+          `${stream.shortName} ${tutorMode === "socratic" ? "Socratic" : "guided"} chat`,
+          "tutor",
+          `${todayLabel} · ${selectedTopics[0] || source.title}`
+        );
+      }
+    } catch (err) {
+      setChatError(err instanceof Error ? err.message : "Unable to reach study tutor.");
+    } finally {
+      setChatLoading(false);
+    }
+  };
+
+  // --- Study Guide ---
+  const handleGenerateGuide = async () => {
+    setGuideLoading(true);
+    setGuideError(null);
+    try {
+      const res = await fetch("/api/study-guide", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          streamTitle: stream.name,
+          sourceTitle: source.title,
+          sourceText: source.extractedText,
+          selectedTopics,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "Study guide generation failed.");
+      setGuideMarkdown(data.markdown || "");
+      onRecordHistory(
+        `Study guide: ${source.title}`,
+        "guide",
+        `${todayLabel} · ${selectedTopics.length || "All"} topics`
+      );
+    } catch (err) {
+      setGuideError(err instanceof Error ? err.message : "Could not generate study guide.");
+    } finally {
+      setGuideLoading(false);
+    }
+  };
+
+  // --- Quiz ---
+  const handleGenerateQuiz = async () => {
+    setQuizLoading(true);
+    setQuizError(null);
+    setQuizSubmitted(false);
+    setQuizAnswers({});
+    setRemediation("");
+    try {
+      const res = await fetch("/api/quiz/generate", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          streamTitle: stream.name,
+          sourceText: source.extractedText,
+          selectedTopics,
+          difficulty: quizDifficulty,
+          numQuestions: quizCount,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "Quiz generation failed.");
+      setQuizQuestions(Array.isArray(data.questions) ? data.questions : []);
+    } catch (err) {
+      setQuizError(err instanceof Error ? err.message : "Could not generate quiz.");
+    } finally {
+      setQuizLoading(false);
+    }
+  };
+
+  const correctCount = quizQuestions.reduce((acc, q) => {
+    return acc + (quizAnswers[q.id] === q.correctIndex ? 1 : 0);
+  }, 0);
+
+  const handleSubmitQuiz = () => {
+    if (quizQuestions.length === 0) return;
+    setQuizSubmitted(true);
+    const pct = Math.round((correctCount / quizQuestions.length) * 100);
+    onRecordHistory(
+      `${stream.shortName} ${quizDifficulty} quiz (${pct}%)`,
+      "quiz",
+      `${todayLabel} · ${correctCount}/${quizQuestions.length} correct`
+    );
+  };
+
+  const handleRemediate = async () => {
+    const missed = quizQuestions
+      .filter((q) => quizAnswers[q.id] !== q.correctIndex)
+      .map((q) => ({
+        topic: q.topic,
+        question: q.question,
+        userAnswer:
+          quizAnswers[q.id] !== undefined
+            ? q.options[quizAnswers[q.id]]
+            : "No option selected",
+        correctAnswer: q.options[q.correctIndex],
+      }));
+    if (missed.length === 0) return;
+
+    setRemediating(true);
+    setQuizError(null);
+    try {
+      const res = await fetch("/api/quiz/remediate", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          missedItems: missed,
+          sourceText: source.extractedText,
+          streamTitle: stream.name,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "Remediation failed.");
+      setRemediation(data.remediation || "");
+    } catch (err) {
+      setQuizError(err instanceof Error ? err.message : "Could not generate remediation.");
+    } finally {
+      setRemediating(false);
+    }
+  };
+
+  // --- Flashcards ---
+  const handleGenerateFlashcards = async () => {
+    setCardsLoading(true);
+    setCardsError(null);
+    try {
+      const res = await fetch("/api/flashcards/generate", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          streamTitle: stream.name,
+          sourceText: source.extractedText,
+          selectedTopics,
+          count: cardCount,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "Flashcard generation failed.");
+      const cards: FlashcardItem[] = Array.isArray(data.cards) ? data.cards : [];
+      setFlashcards(cards);
+      setCardIndex(0);
+      setCardFlipped(false);
+      setShowHint(false);
+      onRecordHistory(
+        `Flashcard deck (${cards.length} cards)`,
+        "flashcards",
+        `${todayLabel} · ${stream.shortName}`
+      );
+    } catch (err) {
+      setCardsError(err instanceof Error ? err.message : "Could not generate flashcards.");
+    } finally {
+      setCardsLoading(false);
+    }
+  };
+
+  const handleExportAnkiCsv = () => {
+    if (flashcards.length === 0) return;
+    const escapeCsv = (val: string) => `"${val.replace(/"/g, '""')}"`;
+    const rows = flashcards.map((c) =>
+      [escapeCsv(c.front), escapeCsv(c.back), escapeCsv(c.topic)].join(",")
+    );
+    const csv = ["Front,Back,Tags", ...rows].join("\n");
+    const slug = stream.shortName.toLowerCase().replace(/\s+/g, "-");
+    downloadFile(`atelier-flashcards-${slug}.csv`, csv, "text/csv;charset=utf-8");
+  };
+
+  const currentCard = flashcards[cardIndex] || null;
+  const masteredCount = flashcards.filter((c) => c.mastered).length;
+
+  return (
+    <section
+      id="study-studio"
+      className="rounded-xl bg-light-surface-container-lowest dark:bg-dark-surface-container-low border border-light-outline-variant dark:border-dark-outline-variant p-5 sm:p-7 flex flex-col gap-6"
+    >
+      {/* Document Source & Ingestion Header */}
+      <div className="flex flex-col gap-4 pb-5 border-b border-light-outline-variant/70 dark:border-dark-outline-variant">
+        <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-4">
+          <div className="space-y-1">
+            <div className="flex flex-wrap items-center gap-2 text-xs text-light-on-surface-variant dark:text-dark-on-surface-variant font-mono">
+              <span>{stream.badge}</span>
+              <span aria-hidden="true">·</span>
+              <span>{source.isCustomUpload ? "Uploaded Source" : "Stream Starter Pack"}</span>
+              <span aria-hidden="true">·</span>
+              <span className="tabular-nums">{source.topics.length} topics</span>
+            </div>
+            <h2 className="font-headline text-2xl font-bold text-light-on-surface dark:text-dark-on-surface">
+              {source.title}
+            </h2>
+            <p className="font-body text-sm text-light-on-surface-variant dark:text-dark-on-surface-variant max-w-2xl">
+              {source.summary}
+            </p>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <input
+              ref={fileInputRef}
+              type="file"
+              accept=".pdf,.txt,.md,.csv,.png,.jpg,.jpeg,.webp"
+              onChange={handleFileUpload}
+              className="hidden"
+            />
+            <button
+              type="button"
+              onClick={() => fileInputRef.current?.click()}
+              disabled={ingesting}
+              className="inline-flex items-center gap-1.5 rounded-full bg-light-primary-container text-light-on-primary-container px-4 py-2 font-label text-xs font-semibold transition-colors hover:bg-light-primary hover:text-light-on-primary disabled:opacity-50 cursor-pointer whitespace-nowrap"
+            >
+              <span className="material-symbols-outlined text-base" aria-hidden="true">
+                upload_file
+              </span>
+              <span>{ingesting ? "Analyzing..." : "Upload PDF / Notes / Image"}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setShowPasteBox((v) => !v)}
+              className="inline-flex items-center gap-1.5 rounded-full bg-light-surface-container-low dark:bg-dark-surface-container border border-light-outline-variant dark:border-dark-outline-variant text-light-on-surface dark:text-dark-on-surface px-4 py-2 font-label text-xs font-semibold hover:bg-light-surface-container cursor-pointer whitespace-nowrap"
+            >
+              <span className="material-symbols-outlined text-base" aria-hidden="true">
+                edit_note
+              </span>
+              <span>Paste Text</span>
+            </button>
+
+            {source.isCustomUpload && (
+              <button
+                type="button"
+                onClick={() => {
+                  onResetSource();
+                  setSelectedTopics([]);
+                }}
+                className="inline-flex items-center gap-1 rounded-full bg-light-surface-container-low dark:bg-dark-surface-container border border-light-outline-variant dark:border-dark-outline-variant text-light-on-surface-variant px-3.5 py-2 font-label text-xs font-semibold hover:text-light-on-surface cursor-pointer whitespace-nowrap"
+              >
+                <span className="material-symbols-outlined text-base" aria-hidden="true">
+                  restart_alt
+                </span>
+                <span>Reset Pack</span>
+              </button>
+            )}
+          </div>
+        </div>
+
+        {showPasteBox && (
+          <form
+            onSubmit={handleIngestPaste}
+            className="rounded-lg bg-light-surface-container-low dark:bg-dark-surface-container border border-light-outline-variant dark:border-dark-outline-variant p-4 flex flex-col gap-3"
+          >
+            <div className="flex items-center justify-between">
+              <span className="font-title text-sm font-semibold text-light-on-surface dark:text-dark-on-surface">
+                Paste Lecture Notes or Article Text
+              </span>
+              <button
+                type="button"
+                onClick={() => setShowPasteBox(false)}
+                className="font-label text-xs text-light-on-surface-variant hover:text-light-on-surface cursor-pointer"
+              >
+                Close
+              </button>
+            </div>
+            <input
+              type="text"
+              value={pasteTitle}
+              onChange={(e) => setPasteTitle(e.target.value)}
+              placeholder="Document title (optional)"
+              className="rounded-md bg-light-surface-container-lowest dark:bg-dark-surface-container-lowest border border-light-outline-variant dark:border-dark-outline-variant px-3 py-2 text-sm text-light-on-surface dark:text-dark-on-surface focus:outline-none focus:ring-2 focus:ring-deep-mocha"
+            />
+            <textarea
+              rows={4}
+              value={pasteText}
+              onChange={(e) => setPasteText(e.target.value)}
+              placeholder="Paste syllabus, chapter notes, equations, or essay passages here..."
+              className="rounded-md bg-light-surface-container-lowest dark:bg-dark-surface-container-lowest border border-light-outline-variant dark:border-dark-outline-variant px-3 py-2 text-sm text-light-on-surface dark:text-dark-on-surface focus:outline-none focus:ring-2 focus:ring-deep-mocha"
+            />
+            <div className="flex justify-end">
+              <button
+                type="submit"
+                disabled={ingesting || !pasteText.trim()}
+                className="rounded-full bg-light-primary-container text-light-on-primary-container px-5 py-2 font-label text-xs font-semibold hover:bg-light-primary disabled:opacity-50 cursor-pointer"
+              >
+                {ingesting ? "Extracting Topics..." : "Extract Topics & Load Notes"}
+              </button>
+            </div>
+          </form>
+        )}
+
+        {ingestError && (
+          <div className="rounded-lg bg-light-error-container text-light-on-error-container px-4 py-2.5 text-xs font-semibold flex items-center gap-2">
+            <span className="material-symbols-outlined text-base shrink-0" aria-hidden="true">
+              error
+            </span>
+            <span>{ingestError}</span>
+          </div>
+        )}
+
+        {/* Interactive Topic Filter Bar */}
+        <div className="flex flex-col gap-2.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="font-label text-xs font-semibold text-light-on-surface-variant dark:text-dark-on-surface-variant">
+              Topic Scope ({selectedTopics.length === 0 ? "All topics active" : `${selectedTopics.length} selected`})
+            </span>
+            <form onSubmit={handleAddCustomTopic} className="flex items-center gap-1.5">
+              <input
+                type="text"
+                value={customTopicInput}
+                onChange={(e) => setCustomTopicInput(e.target.value)}
+                placeholder="Add custom topic..."
+                className="rounded-full bg-light-surface-container-low dark:bg-dark-surface-container border border-light-outline-variant dark:border-dark-outline-variant px-3 py-1 text-xs text-light-on-surface dark:text-dark-on-surface focus:outline-none focus:ring-1 focus:ring-deep-mocha w-40"
+              />
+              <button
+                type="submit"
+                disabled={!customTopicInput.trim()}
+                className="rounded-full bg-light-surface-container dark:bg-dark-surface-container-high border border-light-outline-variant dark:border-dark-outline-variant px-3 py-1 font-label text-xs font-semibold text-light-on-surface dark:text-dark-on-surface disabled:opacity-40 cursor-pointer"
+              >
+                Add
+              </button>
+            </form>
+          </div>
+
+          <div className="flex flex-wrap gap-1.5" role="group" aria-label="Filter study tools by topic">
+            <button
+              type="button"
+              onClick={() => setSelectedTopics([])}
+              className={`rounded-full px-3 py-1.5 font-label text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap ${
+                selectedTopics.length === 0
+                  ? "bg-light-primary-container text-light-on-primary-container"
+                  : "bg-light-surface-container-low dark:bg-dark-surface-container border border-light-outline-variant dark:border-dark-outline-variant text-light-on-surface dark:text-dark-on-surface hover:bg-light-surface-container"
+              }`}
+            >
+              All Topics
+            </button>
+            {source.topics.map((topic) => {
+              const active = selectedTopics.includes(topic);
+              return (
+                <button
+                  key={topic}
+                  type="button"
+                  onClick={() => toggleTopic(topic)}
+                  className={`rounded-full px-3 py-1.5 font-label text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap ${
+                    active
+                      ? "bg-light-primary-container text-light-on-primary-container"
+                      : "bg-light-surface-container-low dark:bg-dark-surface-container border border-light-outline-variant dark:border-dark-outline-variant text-light-on-surface dark:text-dark-on-surface hover:bg-light-surface-container"
+                  }`}
+                >
+                  {topic}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      </div>
+
+      {/* Studio Mode Tabs */}
+      <div
+        role="tablist"
+        aria-label="Study studio modes"
+        className="flex flex-wrap items-center gap-1.5 p-1.5 rounded-xl bg-light-surface-container-low dark:bg-dark-surface-container border border-light-outline-variant dark:border-dark-outline-variant"
+      >
+        {(
+          [
+            { id: "tutor", label: "Tutor Chat", icon: "chat_bubble" },
+            { id: "guide", label: "Study Guide", icon: "menu_book" },
+            { id: "quiz", label: "Adaptive Quiz", icon: "quiz" },
+            { id: "flashcards", label: "Flashcards", icon: "style" },
+          ] as const
+        ).map((tab) => {
+          const active = activeTab === tab.id;
+          return (
+            <button
+              key={tab.id}
+              type="button"
+              role="tab"
+              aria-selected={active}
+              onClick={() => onChangeTab(tab.id)}
+              className={`flex-1 min-w-[120px] inline-flex items-center justify-center gap-2 rounded-lg px-4 py-2.5 font-label text-xs sm:text-sm font-semibold transition-colors cursor-pointer whitespace-nowrap ${
+                active
+                  ? "bg-light-primary-container text-light-on-primary-container shadow-sm"
+                  : "text-light-on-surface-variant dark:text-dark-on-surface-variant hover:text-light-on-surface dark:hover:text-dark-on-surface hover:bg-light-surface-container dark:hover:bg-dark-surface-container-high"
+              }`}
+            >
+              <span className="material-symbols-outlined text-base" aria-hidden="true">
+                {tab.icon}
+              </span>
+              <span>{tab.label}</span>
+            </button>
+          );
+        })}
+      </div>
+
+      {/* TAB 1: TUTOR CHAT */}
+      {activeTab === "tutor" && (
+        <div className="flex flex-col gap-4">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="inline-flex items-center gap-1 p-1 rounded-lg bg-light-surface-container-low dark:bg-dark-surface-container border border-light-outline-variant dark:border-dark-outline-variant">
+              <button
+                type="button"
+                onClick={() => setTutorMode("direct")}
+                className={`px-3 py-1.5 rounded-md font-label text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap ${
+                  tutorMode === "direct"
+                    ? "bg-light-surface-container-lowest dark:bg-dark-surface-container-high text-light-on-surface dark:text-dark-on-surface shadow-xs"
+                    : "text-light-on-surface-variant dark:text-dark-on-surface-variant"
+                }`}
+              >
+                Direct Clarity
+              </button>
+              <button
+                type="button"
+                onClick={() => setTutorMode("socratic")}
+                className={`px-3 py-1.5 rounded-md font-label text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap ${
+                  tutorMode === "socratic"
+                    ? "bg-light-surface-container-lowest dark:bg-dark-surface-container-high text-light-on-surface dark:text-dark-on-surface shadow-xs"
+                    : "text-light-on-surface-variant dark:text-dark-on-surface-variant"
+                }`}
+              >
+                Socratic Coaching
+              </button>
+            </div>
+
+            {messages.length > 0 && (
+              <button
+                type="button"
+                onClick={() => {
+                  setMessages([]);
+                  setChatError(null);
+                }}
+                className="font-label text-xs font-semibold text-light-on-surface-variant hover:text-light-on-surface cursor-pointer"
+              >
+                Clear conversation
+              </button>
+            )}
+          </div>
+
+          <div className="min-h-[280px] max-h-[460px] overflow-y-auto rounded-lg bg-light-surface-container-low/70 dark:bg-dark-surface-container/60 border border-light-outline-variant dark:border-dark-outline-variant p-4 flex flex-col gap-4">
+            {messages.length === 0 ? (
+              <div className="my-auto flex flex-col items-center text-center gap-3 py-6">
+                <span className="material-symbols-outlined text-3xl text-deep-mocha dark:text-dark-primary" aria-hidden="true">
+                  psychology
+                </span>
+                <p className="font-title text-base font-semibold text-light-on-surface dark:text-dark-on-surface">
+                  Ask anything about {source.title}
+                </p>
+                <p className="font-body text-xs text-light-on-surface-variant dark:text-dark-on-surface-variant max-w-md">
+                  {tutorMode === "socratic"
+                    ? "Socratic Coaching will guide you with sharp questions and hints rather than spoiling the full solution."
+                    : "Direct Clarity gives step-by-step grounded explanations and worked equations."}
+                </p>
+                <div className="flex flex-wrap justify-center gap-2 pt-2">
+                  {[
+                    `Explain ${source.topics[0] || stream.shortName} simply`,
+                    `Give me a practice problem on ${source.topics[1] || source.topics[0] || stream.shortName}`,
+                    "What are the 3 most common exam mistakes here?",
+                  ].map((suggestion) => (
+                    <button
+                      key={suggestion}
+                      type="button"
+                      onClick={() => sendTutorQuestion(suggestion)}
+                      className="rounded-full bg-light-surface-container-lowest dark:bg-dark-surface-container border border-light-outline-variant dark:border-dark-outline-variant px-3.5 py-1.5 font-label text-xs text-light-on-surface dark:text-dark-on-surface hover:bg-light-surface-container cursor-pointer"
+                    >
+                      {suggestion}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            ) : (
+              messages.map((m) => (
+                <div
+                  key={m.id}
+                  className={`flex flex-col gap-1 max-w-[88%] ${
+                    m.role === "user" ? "self-end items-end" : "self-start items-start"
+                  }`}
+                >
+                  <span className="font-mono text-[11px] text-light-on-surface-variant dark:text-dark-on-surface-variant">
+                    {m.role === "user" ? "You" : `Atelier Mentor (${m.mode === "socratic" ? "Socratic" : "Direct"})`} · {m.timestamp}
+                  </span>
+                  <div
+                    className={`rounded-xl px-4 py-3 border ${
+                      m.role === "user"
+                        ? "bg-light-primary-container text-light-on-primary-container border-light-primary-container"
+                        : "bg-light-surface-container-lowest dark:bg-dark-surface-container border-light-outline-variant dark:border-dark-outline-variant text-light-on-surface dark:text-dark-on-surface"
+                    }`}
+                  >
+                    {m.role === "user" ? (
+                      <p className="font-body text-sm leading-relaxed">{m.content}</p>
+                    ) : (
+                      <MarkdownView content={m.content} />
+                    )}
+                  </div>
+                </div>
+              ))
+            )}
+            {chatLoading && (
+              <div className="self-start rounded-xl px-4 py-3 bg-light-surface-container-lowest dark:bg-dark-surface-container border border-light-outline-variant text-xs font-label text-light-on-surface-variant">
+                Atelier Mentor is thinking...
+              </div>
+            )}
+          </div>
+
+          {chatError && (
+            <div className="rounded-lg bg-light-error-container text-light-on-error-container px-4 py-2.5 text-xs font-semibold">
+              {chatError}
+            </div>
+          )}
+
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              sendTutorQuestion(chatInput);
+            }}
+            className="flex flex-col sm:flex-row gap-2.5"
+          >
+            <input
+              type="text"
+              value={chatInput}
+              onChange={(e) => setChatInput(e.target.value)}
+              placeholder={`Ask your mentor about ${selectedTopics[0] || stream.shortName}...`}
+              className="flex-1 rounded-full bg-light-surface-container-low dark:bg-dark-surface-container border border-light-outline-variant dark:border-dark-outline-variant px-4 py-2.5 text-sm text-light-on-surface dark:text-dark-on-surface placeholder:text-light-on-surface-variant/60 focus:outline-none focus:ring-2 focus:ring-deep-mocha"
+            />
+            <button
+              type="submit"
+              disabled={chatLoading || !chatInput.trim()}
+              className="inline-flex items-center justify-center gap-2 rounded-full bg-light-primary-container text-light-on-primary-container px-6 py-2.5 font-label text-sm font-semibold hover:bg-light-primary disabled:opacity-50 cursor-pointer whitespace-nowrap"
+            >
+              <span>Ask Mentor</span>
+              <span className="material-symbols-outlined text-base" aria-hidden="true">
+                send
+              </span>
+            </button>
+          </form>
+        </div>
+      )}
+
+      {/* TAB 2: STUDY GUIDE */}
+      {activeTab === "guide" && (
+        <div className="flex flex-col gap-4">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <p className="font-body text-sm text-light-on-surface-variant dark:text-dark-on-surface-variant">
+              Synthesize structured principles, worked equations, misconceptions, and self-checks from your active topics.
+            </p>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={handleGenerateGuide}
+                disabled={guideLoading}
+                className="inline-flex items-center gap-2 rounded-full bg-light-primary-container text-light-on-primary-container px-5 py-2.5 font-label text-xs font-semibold hover:bg-light-primary disabled:opacity-50 cursor-pointer whitespace-nowrap"
+              >
+                <span className="material-symbols-outlined text-base" aria-hidden="true">
+                  auto_stories
+                </span>
+                <span>{guideLoading ? "Composing Guide..." : "Generate Study Guide"}</span>
+              </button>
+
+              {guideMarkdown && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    downloadFile(
+                      `${stream.shortName.toLowerCase()}-study-guide.md`,
+                      guideMarkdown,
+                      "text/markdown;charset=utf-8"
+                    )
+                  }
+                  className="inline-flex items-center gap-1.5 rounded-full bg-light-surface-container-low dark:bg-dark-surface-container border border-light-outline-variant dark:border-dark-outline-variant text-light-on-surface dark:text-dark-on-surface px-4 py-2.5 font-label text-xs font-semibold hover:bg-light-surface-container cursor-pointer whitespace-nowrap"
+                >
+                  <span className="material-symbols-outlined text-base" aria-hidden="true">
+                    download
+                  </span>
+                  <span>Download .md</span>
+                </button>
+              )}
+            </div>
+          </div>
+
+          {guideError && (
+            <div className="rounded-lg bg-light-error-container text-light-on-error-container px-4 py-2.5 text-xs font-semibold">
+              {guideError}
+            </div>
+          )}
+
+          {guideMarkdown ? (
+            <article className="rounded-lg bg-light-surface-container-low/70 dark:bg-dark-surface-container border border-light-outline-variant dark:border-dark-outline-variant p-5 sm:p-6">
+              <MarkdownView content={guideMarkdown} />
+            </article>
+          ) : (
+            <div className="rounded-lg border border-dashed border-light-outline-variant dark:border-dark-outline-variant p-8 text-center text-sm text-light-on-surface-variant dark:text-dark-on-surface-variant">
+              Click <strong>Generate Study Guide</strong> to compose a formatted, downloadable study sheet.
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* TAB 3: ADAPTIVE QUIZ */}
+      {activeTab === "quiz" && (
+        <div className="flex flex-col gap-5">
+          <div className="flex flex-wrap items-center justify-between gap-4 rounded-lg bg-light-surface-container-low dark:bg-dark-surface-container border border-light-outline-variant dark:border-dark-outline-variant p-4">
+            <div className="flex flex-wrap items-center gap-4">
+              <label className="flex items-center gap-2 font-label text-xs font-semibold text-light-on-surface dark:text-dark-on-surface">
+                <span>Questions: {quizCount}</span>
+                <input
+                  type="range"
+                  min={3}
+                  max={10}
+                  value={quizCount}
+                  onChange={(e) => setQuizCount(Number(e.target.value))}
+                  className="accent-deep-mocha w-24 cursor-pointer"
+                />
+              </label>
+
+              <div className="flex items-center gap-1" role="group" aria-label="Quiz difficulty">
+                {(["Easy", "Medium", "Hard"] as QuizDifficulty[]).map((level) => (
+                  <button
+                    key={level}
+                    type="button"
+                    onClick={() => setQuizDifficulty(level)}
+                    className={`rounded-full px-3 py-1 font-label text-xs font-semibold transition-colors cursor-pointer ${
+                      quizDifficulty === level
+                        ? "bg-light-primary-container text-light-on-primary-container"
+                        : "bg-light-surface-container-lowest dark:bg-dark-surface-container-high border border-light-outline-variant dark:border-dark-outline-variant text-light-on-surface dark:text-dark-on-surface"
+                    }`}
+                  >
+                    {level}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <button
+              type="button"
+              onClick={handleGenerateQuiz}
+              disabled={quizLoading}
+              className="inline-flex items-center gap-2 rounded-full bg-light-primary-container text-light-on-primary-container px-5 py-2 font-label text-xs font-semibold hover:bg-light-primary disabled:opacity-50 cursor-pointer whitespace-nowrap"
+            >
+              <span className="material-symbols-outlined text-base" aria-hidden="true">
+                quiz
+              </span>
+              <span>{quizLoading ? "Building Quiz..." : "Generate Quiz"}</span>
+            </button>
+          </div>
+
+          {quizError && (
+            <div className="rounded-lg bg-light-error-container text-light-on-error-container px-4 py-2.5 text-xs font-semibold">
+              {quizError}
+            </div>
+          )}
+
+          {quizQuestions.length > 0 ? (
+            <div className="flex flex-col gap-4">
+              {quizSubmitted && (
+                <div className="rounded-lg bg-soft-beige/45 dark:bg-dark-surface-container-high border border-light-outline-variant dark:border-dark-outline-variant p-4 flex flex-wrap items-center justify-between gap-3">
+                  <div>
+                    <p className="font-title text-base font-bold text-light-on-surface dark:text-dark-on-surface tabular-nums">
+                      Score: {correctCount} / {quizQuestions.length} (
+                      {Math.round((correctCount / quizQuestions.length) * 100)}%)
+                    </p>
+                    <p className="font-body text-xs text-light-on-surface-variant dark:text-dark-on-surface-variant">
+                      {correctCount === quizQuestions.length
+                        ? "Complete mastery across every question!"
+                        : "Review missed questions below or ask your mentor for targeted remediation."}
+                    </p>
+                  </div>
+
+                  {correctCount < quizQuestions.length && (
+                    <button
+                      type="button"
+                      onClick={handleRemediate}
+                      disabled={remediating}
+                      className="inline-flex items-center gap-1.5 rounded-full bg-light-primary-container text-light-on-primary-container px-4 py-2 font-label text-xs font-semibold hover:bg-light-primary disabled:opacity-50 cursor-pointer whitespace-nowrap"
+                    >
+                      <span className="material-symbols-outlined text-base" aria-hidden="true">
+                        healing
+                      </span>
+                      <span>
+                        {remediating ? "Preparing Coaching..." : "Remediate Weak Areas"}
+                      </span>
+                    </button>
+                  )}
+                </div>
+              )}
+
+              {quizQuestions.map((q, idx) => {
+                const chosen = quizAnswers[q.id];
+                const isCorrect = quizSubmitted && chosen === q.correctIndex;
+                return (
+                  <article
+                    key={q.id}
+                    className="rounded-lg bg-light-surface-container-low/70 dark:bg-dark-surface-container border border-light-outline-variant dark:border-dark-outline-variant p-4 sm:p-5 flex flex-col gap-3"
+                  >
+                    <div className="flex items-center justify-between gap-2 text-xs font-mono text-light-on-surface-variant dark:text-dark-on-surface-variant">
+                      <span>
+                        Question {idx + 1} · {q.topic}
+                      </span>
+                      {quizSubmitted && (
+                        <span
+                          className={`inline-flex items-center gap-1 font-semibold ${
+                            isCorrect
+                              ? "text-deep-mocha dark:text-dark-primary"
+                              : "text-light-error dark:text-dark-error"
+                          }`}
+                        >
+                          <span className="material-symbols-outlined text-sm" aria-hidden="true">
+                            {isCorrect ? "check_circle" : "cancel"}
+                          </span>
+                          <span>{isCorrect ? "Correct" : "Missed"}</span>
+                        </span>
+                      )}
+                    </div>
+
+                    <h3 className="font-title text-base font-semibold text-light-on-surface dark:text-dark-on-surface">
+                      {q.question}
+                    </h3>
+
+                    <div className="grid grid-cols-1 gap-2">
+                      {q.options.map((opt, optIdx) => {
+                        const selected = chosen === optIdx;
+                        const correctOpt = quizSubmitted && optIdx === q.correctIndex;
+                        const wrongChosen = quizSubmitted && selected && optIdx !== q.correctIndex;
+
+                        return (
+                          <button
+                            key={optIdx}
+                            type="button"
+                            disabled={quizSubmitted}
+                            onClick={() =>
+                              setQuizAnswers((prev) => ({ ...prev, [q.id]: optIdx }))
+                            }
+                            className={`text-left rounded-lg px-3.5 py-2.5 border text-sm transition-colors flex items-center gap-2.5 cursor-pointer disabled:cursor-default ${
+                              correctOpt
+                                ? "bg-light-secondary-container border-deep-mocha text-light-on-secondary-container font-semibold"
+                                : wrongChosen
+                                  ? "bg-light-error-container border-light-error text-light-on-error-container"
+                                  : selected
+                                    ? "bg-light-primary-container border-light-primary-container text-light-on-primary-container"
+                                    : "bg-light-surface-container-lowest dark:bg-dark-surface-container-lowest border-light-outline-variant dark:border-dark-outline-variant text-light-on-surface dark:text-dark-on-surface hover:bg-light-surface-container"
+                            }`}
+                          >
+                            <span className="font-mono text-xs opacity-75">
+                              {String.fromCharCode(65 + optIdx)}.
+                            </span>
+                            <span>{opt}</span>
+                          </button>
+                        );
+                      })}
+                    </div>
+
+                    {quizSubmitted && (
+                      <p className="text-xs leading-relaxed text-light-on-surface-variant dark:text-dark-on-surface-variant pt-1 border-t border-light-outline-variant/50">
+                        <strong className="text-light-on-surface dark:text-dark-on-surface">
+                          Explanation:
+                        </strong>{" "}
+                        {q.explanation}
+                      </p>
+                    )}
+                  </article>
+                );
+              })}
+
+              {!quizSubmitted && (
+                <div className="flex justify-end">
+                  <button
+                    type="button"
+                    onClick={handleSubmitQuiz}
+                    disabled={Object.keys(quizAnswers).length < quizQuestions.length}
+                    className="rounded-full bg-light-primary-container text-light-on-primary-container px-6 py-2.5 font-label text-sm font-semibold hover:bg-light-primary disabled:opacity-50 cursor-pointer"
+                  >
+                    Submit &amp; Grade Quiz ({Object.keys(quizAnswers).length}/{quizQuestions.length})
+                  </button>
+                </div>
+              )}
+
+              {remediation && (
+                <article className="rounded-lg bg-light-surface-container-lowest dark:bg-dark-surface-container border border-light-outline-variant dark:border-dark-outline-variant p-5">
+                  <h3 className="font-headline text-lg font-bold text-light-on-surface dark:text-dark-on-surface mb-2">
+                    Targeted Remediation Plan
+                  </h3>
+                  <MarkdownView content={remediation} />
+                </article>
+              )}
+            </div>
+          ) : (
+            <div className="rounded-lg border border-dashed border-light-outline-variant dark:border-dark-outline-variant p-8 text-center text-sm text-light-on-surface-variant dark:text-dark-on-surface-variant">
+              Pick a question count and difficulty, then click <strong>Generate Quiz</strong>.
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* TAB 4: FLASHCARDS */}
+      {activeTab === "flashcards" && (
+        <div className="flex flex-col gap-5">
+          <div className="flex flex-wrap items-center justify-between gap-4 rounded-lg bg-light-surface-container-low dark:bg-dark-surface-container border border-light-outline-variant dark:border-dark-outline-variant p-4">
+            <label className="flex items-center gap-2 font-label text-xs font-semibold text-light-on-surface dark:text-dark-on-surface">
+              <span>Deck size: {cardCount} cards</span>
+              <input
+                type="range"
+                min={8}
+                max={15}
+                value={cardCount}
+                onChange={(e) => setCardCount(Number(e.target.value))}
+                className="accent-deep-mocha w-24 cursor-pointer"
+              />
+            </label>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={handleGenerateFlashcards}
+                disabled={cardsLoading}
+                className="inline-flex items-center gap-2 rounded-full bg-light-primary-container text-light-on-primary-container px-5 py-2 font-label text-xs font-semibold hover:bg-light-primary disabled:opacity-50 cursor-pointer whitespace-nowrap"
+              >
+                <span className="material-symbols-outlined text-base" aria-hidden="true">
+                  style
+                </span>
+                <span>{cardsLoading ? "Crafting Deck..." : "Generate Flashcards"}</span>
+              </button>
+
+              {flashcards.length > 0 && (
+                <button
+                  type="button"
+                  onClick={handleExportAnkiCsv}
+                  className="inline-flex items-center gap-1.5 rounded-full bg-light-surface-container-lowest dark:bg-dark-surface-container-high border border-light-outline-variant dark:border-dark-outline-variant text-light-on-surface dark:text-dark-on-surface px-4 py-2 font-label text-xs font-semibold hover:bg-light-surface-container cursor-pointer whitespace-nowrap"
+                >
+                  <span className="material-symbols-outlined text-base" aria-hidden="true">
+                    download
+                  </span>
+                  <span>Export Anki CSV</span>
+                </button>
+              )}
+            </div>
+          </div>
+
+          {cardsError && (
+            <div className="rounded-lg bg-light-error-container text-light-on-error-container px-4 py-2.5 text-xs font-semibold">
+              {cardsError}
+            </div>
+          )}
+
+          {currentCard ? (
+            <div className="flex flex-col items-center gap-4">
+              <div className="w-full flex items-center justify-between text-xs font-mono text-light-on-surface-variant dark:text-dark-on-surface-variant tabular-nums">
+                <span>
+                  Card {cardIndex + 1} / {flashcards.length} · {currentCard.topic}
+                </span>
+                <span>
+                  {masteredCount} / {flashcards.length} mastered
+                </span>
+              </div>
+
+              <div className="w-full max-w-xl perspective-1000">
+                <button
+                  type="button"
+                  onClick={() => setCardFlipped((f) => !f)}
+                  className="w-full min-h-[220px] relative transform-style-3d transition-transform duration-300 cursor-pointer text-left"
+                  style={{
+                    transform: cardFlipped ? "rotateY(180deg)" : "rotateY(0deg)",
+                  }}
+                >
+                  {/* Front */}
+                  <div className="absolute inset-0 backface-hidden rounded-xl bg-light-surface-container dark:bg-dark-surface-container border border-light-outline-variant dark:border-dark-outline-variant p-6 flex flex-col justify-between">
+                    <span className="font-mono text-xs text-deep-mocha dark:text-dark-primary">
+                      PROMPT · TAP TO FLIP
+                    </span>
+                    <p className="font-headline text-xl font-bold text-light-on-surface dark:text-dark-on-surface leading-snug my-auto py-3">
+                      {currentCard.front}
+                    </p>
+                    <span className="font-label text-xs text-light-on-surface-variant dark:text-dark-on-surface-variant">
+                      Topic: {currentCard.topic}
+                    </span>
+                  </div>
+
+                  {/* Back */}
+                  <div className="absolute inset-0 backface-hidden rotate-y-180 rounded-xl bg-soft-beige/45 dark:bg-dark-surface-container-high border border-deep-mocha/30 p-6 flex flex-col justify-between">
+                    <span className="font-mono text-xs text-deep-mocha dark:text-dark-primary">
+                      ANSWER · TAP TO FLIP BACK
+                    </span>
+                    <p className="font-body text-base text-light-on-surface dark:text-dark-on-surface leading-relaxed my-auto py-3">
+                      {currentCard.back}
+                    </p>
+                    <span className="font-label text-xs text-light-on-surface-variant dark:text-dark-on-surface-variant">
+                      {currentCard.mastered ? "Marked as Mastered" : "Reviewing"}
+                    </span>
+                  </div>
+                </button>
+              </div>
+
+              {showHint && currentCard.hint && (
+                <p className="text-xs font-body text-light-on-surface-variant dark:text-dark-on-surface-variant bg-light-surface-container-low dark:bg-dark-surface-container px-4 py-2 rounded-full border border-light-outline-variant">
+                  Hint: {currentCard.hint}
+                </p>
+              )}
+
+              <div className="flex flex-wrap items-center justify-center gap-2.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setCardIndex((i) => (i - 1 + flashcards.length) % flashcards.length);
+                    setCardFlipped(false);
+                    setShowHint(false);
+                  }}
+                  className="rounded-full bg-light-surface-container-low dark:bg-dark-surface-container border border-light-outline-variant px-4 py-2 font-label text-xs font-semibold hover:bg-light-surface-container cursor-pointer"
+                >
+                  Previous
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setShowHint((h) => !h)}
+                  className="rounded-full bg-light-surface-container-low dark:bg-dark-surface-container border border-light-outline-variant px-4 py-2 font-label text-xs font-semibold hover:bg-light-surface-container cursor-pointer"
+                >
+                  {showHint ? "Hide Hint" : "Show Hint"}
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setFlashcards((prev) =>
+                      prev.map((c, idx) =>
+                        idx === cardIndex ? { ...c, mastered: !c.mastered } : c
+                      )
+                    );
+                  }}
+                  className={`rounded-full px-4 py-2 font-label text-xs font-semibold cursor-pointer ${
+                    currentCard.mastered
+                      ? "bg-light-secondary-container text-light-on-secondary-container"
+                      : "bg-light-primary-container text-light-on-primary-container"
+                  }`}
+                >
+                  {currentCard.mastered ? "Mastered ✓" : "Mark Mastered"}
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setCardIndex((i) => (i + 1) % flashcards.length);
+                    setCardFlipped(false);
+                    setShowHint(false);
+                  }}
+                  className="rounded-full bg-light-surface-container-low dark:bg-dark-surface-container border border-light-outline-variant px-4 py-2 font-label text-xs font-semibold hover:bg-light-surface-container cursor-pointer"
+                >
+                  Next
+                </button>
+              </div>
+            </div>
+          ) : (
+            <div className="rounded-lg border border-dashed border-light-outline-variant dark:border-dark-outline-variant p-8 text-center text-sm text-light-on-surface-variant dark:text-dark-on-surface-variant">
+              Select a deck size and click <strong>Generate Flashcards</strong> to practice active recall.
+            </div>
+          )}
+        </div>
+      )}
+    </section>
+  );
+};

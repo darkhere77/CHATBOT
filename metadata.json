@@ -1,0 +1,6 @@
+{
+  "name": "Atelier Mentor — Study Workspace",
+  "description": "An editorial AI study companion with multimodal document ingestion, Socratic tutoring, study guides, adaptive quizzes, flashcards, and oral voice assessments.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,112 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme {
+  --color-soft-beige: #D8BFA0;
+  --color-deep-mocha: #59432F;
+  --color-warm-taupe: #98785A;
+
+  --color-light-primary: #412D1A;
+  --color-light-on-primary: #FFFFFF;
+  --color-light-primary-container: #59432F;
+  --color-light-on-primary-container: #F9DEBE;
+  --color-light-secondary: #76593D;
+  --color-light-on-secondary: #FFFFFF;
+  --color-light-secondary-container: #FDD6B2;
+  --color-light-on-secondary-container: #5B4026;
+  --color-light-tertiary: #24333F;
+  --color-light-on-tertiary: #FFFFFF;
+  --color-light-tertiary-container: #3A4956;
+  --color-light-on-tertiary-container: #C6D6E6;
+  --color-light-error: #BA1A1A;
+  --color-light-on-error: #FFFFFF;
+  --color-light-error-container: #FFDAD6;
+  --color-light-on-error-container: #410002;
+  --color-light-background: #FFF8F4;
+  --color-light-on-background: #261905;
+  --color-light-surface: #FFF8F4;
+  --color-light-surface-dim: #F0D6B6;
+  --color-light-surface-bright: #FFF8F4;
+  --color-light-surface-container-lowest: #FFFFFF;
+  --color-light-surface-container-low: #FFF1E4;
+  --color-light-surface-container: #FFEBD4;
+  --color-light-surface-container-high: #FFE4C3;
+  --color-light-surface-container-highest: #F9DEBE;
+  --color-light-on-surface: #261905;
+  --color-light-surface-variant: #EFE0D5;
+  --color-light-on-surface-variant: #4E453E;
+  --color-light-outline: #80756C;
+  --color-light-outline-variant: #D2C4BA;
+
+  --color-dark-primary: #E0C1A6;
+  --color-dark-on-primary: #402C1A;
+  --color-dark-primary-container: #59432F;
+  --color-dark-on-primary-container: #F9DEBE;
+  --color-dark-secondary: #E5C09D;
+  --color-dark-on-secondary: #432B13;
+  --color-dark-secondary-container: #5C4127;
+  --color-dark-on-secondary-container: #FFDCBE;
+  --color-dark-tertiary: #B8C8D8;
+  --color-dark-on-tertiary: #23323E;
+  --color-dark-tertiary-container: #3A4956;
+  --color-dark-on-tertiary-container: #D4E4F5;
+  --color-dark-background: #1D1101;
+  --color-dark-on-background: #F9DEBE;
+  --color-dark-surface: #1D1101;
+  --color-dark-surface-container-lowest: #170C00;
+  --color-dark-surface-container-low: #261905;
+  --color-dark-surface-container: #2B1D09;
+  --color-dark-surface-container-high: #362712;
+  --color-dark-surface-container-highest: #42321C;
+  --color-dark-on-surface: #F9DEBE;
+  --color-dark-on-surface-variant: #D2C4BA;
+  --color-dark-outline-variant: #4E453E;
+
+  --font-display: "Playfair Display", Georgia, serif;
+  --font-headline: "Playfair Display", Georgia, serif;
+  --font-title: "Raleway", system-ui, sans-serif;
+  --font-body: "Raleway", system-ui, sans-serif;
+  --font-label: "Raleway", system-ui, sans-serif;
+  --font-mono: "Source Code Pro", ui-monospace, monospace;
+}
+
+.material-symbols-outlined {
+  display: inline-block;
+  width: 1em;
+  height: 1em;
+  line-height: 1 !important;
+  box-sizing: content-box;
+  overflow: hidden;
+  white-space: nowrap;
+  direction: ltr;
+  vertical-align: middle;
+  font-variation-settings: "FILL" 0, "wght" 400, "GRAD" 0, "opsz" 24;
+}
+
+.material-symbols-filled {
+  font-variation-settings: "FILL" 1, "wght" 400, "GRAD" 0, "opsz" 24;
+}
+
+/* 3D Flashcard flip helpers */
+.perspective-1000 {
+  perspective: 1000px;
+}
+
+.transform-style-3d {
+  transform-style: preserve-3d;
+}
+
+.backface-hidden {
+  backface-visibility: hidden;
+}
+
+.rotate-y-180 {
+  transform: rotateY(180deg);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    transition-duration: 0.01ms !important;
+    animation-duration: 0.01ms !important;
+  }
+}
