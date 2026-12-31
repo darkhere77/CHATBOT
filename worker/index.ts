@@ -86,17 +86,21 @@ async function runAi(
   temperature = 0.4
 ): Promise<string | null> {
   if (!env.AI) return null;
-  try {
-    const result = await env.AI.run(AI_MODEL, {
-      messages: [{ role: "system", content: system }, ...messages],
-      max_tokens: maxTokens,
-      temperature,
-    });
-    const text = result?.response?.trim();
-    return text ? text : null;
-  } catch {
-    return null;
+  const models = [AI_MODEL, "@cf/meta/llama-3.1-8b-instruct-fast", "@cf/meta/llama-3.2-3b-instruct"];
+  for (const model of models) {
+    try {
+      const result = await env.AI.run(model, {
+        messages: [{ role: "system", content: system }, ...messages],
+        max_tokens: maxTokens,
+        temperature,
+      });
+      const text = result?.response?.trim();
+      if (text) return text;
+    } catch (err) {
+      console.error(`Workers AI error (${model}):`, err instanceof Error ? err.message : String(err));
+    }
   }
+  return null;
 }
 
 async function handleApi(request: Request, env: Env, pathname: string): Promise<Response> {

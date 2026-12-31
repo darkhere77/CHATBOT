@@ -30,6 +30,8 @@ const STOP_WORDS = new Set([
   "those", "being", "having", "doing", "because", "until", "against", "within",
   "explain", "tell", "define", "mean", "meaning", "difference", "works", "work",
   "give", "help", "know", "want", "learn", "teach", "how", "why", "who", "are",
+  "simple", "terms", "tiny", "short", "brief", "quick", "easy", "basic", "please",
+  "example", "examples", "detail", "details", "step", "steps", "like", "beginner",
 ]);
 
 function splitSentences(text: string): string[] {
