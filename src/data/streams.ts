@@ -6,7 +6,7 @@ export const STREAMS: Record<StreamId, StreamSpec> = {
     name: "Science & Discovery",
     shortName: "Science",
     badge: "STEM-01",
-    image: "/assets/atelier/stream_science.png",
+    image: "/assets/atelier/stream_science.jpg",
     alt: "Fine-line ink caricature of a student observing stars through a brass telescope",
     description:
       "Explore physics derivations, thermodynamic laws, and experimental hypotheses guided by your mentor.",
@@ -56,7 +56,7 @@ At constant temperature and pressure, spontaneity is governed by Gibbs free ener
     name: "Commerce & Strategy",
     shortName: "Commerce",
     badge: "ECON-02",
-    image: "/assets/atelier/stream_commerce.png",
+    image: "/assets/atelier/stream_commerce.jpg",
     alt: "Fine-line ink caricature of a young scholar beside a chess knight and balance scale",
     description:
       "Master microeconomics, competitive pricing payoffs, and strategic equilibrium with chess-inspired clarity.",
@@ -103,7 +103,7 @@ When decisions occur sequentially (market entry deterrence, bargaining), players
     name: "Coding & Logic",
     shortName: "Coding",
     badge: "DEV-03",
-    image: "/assets/atelier/stream_coding.png",
+    image: "/assets/atelier/stream_coding.jpg",
     alt: "Fine-line ink caricature of a student sketching geometric logic nodes",
     description:
       "Trace graph traversals, shortest-path invariants, and algorithmic complexity step by step.",
@@ -149,7 +149,7 @@ Negative edge weights violate the greedy finalized-distance invariant and requir
     name: "Arts & Humanities",
     shortName: "Humanities",
     badge: "LIT-04",
-    image: "/assets/atelier/stream_humanities.png",
+    image: "/assets/atelier/stream_humanities.jpg",
     alt: "Fine-line ink caricature of a poet-student with a fountain pen and calligraphic swirls",
     description:
       "Refine historical synthesis, print-culture historiography, and rhetorical argumentation.",
