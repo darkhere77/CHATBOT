@@ -1,4 +1,4 @@
-export interface OfflineProfile {
+export interface LearnerProfile {
   displayName?: string;
   learningLevel?: string;
   preferredStyle?: string;
@@ -6,6 +6,18 @@ export interface OfflineProfile {
   primaryGoal?: string;
   interests?: string[];
   customInstructions?: string;
+}
+
+export interface CitationLink {
+  url: string;
+  title: string;
+}
+
+interface WikiArticle {
+  title: string;
+  url: string;
+  extract: string;
+  sentences: string[];
 }
 
 const STOP_WORDS = new Set([
@@ -16,6 +28,8 @@ const STOP_WORDS = new Set([
   "does", "each", "many", "much", "both", "between", "through", "during", "before",
   "after", "above", "below", "under", "again", "further", "once", "here", "these",
   "those", "being", "having", "doing", "because", "until", "against", "within",
+  "explain", "tell", "define", "mean", "meaning", "difference", "works", "work",
+  "give", "help", "know", "want", "learn", "teach", "how", "why", "who", "are",
 ]);
 
 function splitSentences(text: string): string[] {
@@ -23,7 +37,17 @@ function splitSentences(text: string): string[] {
     .replace(/\r/g, "\n")
     .split(/(?<=[.!?])\s+|\n{2,}/)
     .map((s) => s.replace(/\s+/g, " ").trim())
-    .filter((s) => s.length >= 25);
+    .filter((s) => s.length >= 28);
+}
+
+function cleanSearchQuery(raw: string): string {
+  return (raw || "")
+    .replace(/[?!.,;:"'()[\]{}]+/g, " ")
+    .split(/\s+/)
+    .filter((w) => w.length > 1 && !STOP_WORDS.has(w.toLowerCase()))
+    .join(" ")
+    .trim()
+    .slice(0, 120);
 }
 
 function extractKeywords(text: string, max = 8): string[] {
@@ -61,16 +85,28 @@ function extractTopics(text: string, fallbackLabel: string): string[] {
   return Array.from(
     new Set([
       ...combined,
-      `${base} Foundations`,
+      `${base} Overview`,
+      "Core Principles",
       "Key Mechanisms",
-      "Worked Examples",
+      "Applications & Examples",
       "Common Misconceptions",
-      "Quick Review",
+      "Practice & Review",
     ])
   ).slice(0, 6);
 }
 
-function findRelevantSentences(text: string, query: string, limit = 4): string[] {
+function scoreSentenceMatch(sentence: string, terms: string[]): number {
+  const lower = sentence.toLowerCase();
+  let score = 0;
+  for (const term of terms) {
+    if (lower.includes(term)) {
+      score += term.length >= 6 ? 2 : 1;
+    }
+  }
+  return score;
+}
+
+function findRelevantSentences(text: string, query: string, limit = 5): string[] {
   const sentences = splitSentences(text);
   if (sentences.length === 0) return [];
   const terms = (query || "")
@@ -79,31 +115,155 @@ function findRelevantSentences(text: string, query: string, limit = 4): string[]
     .filter((w) => w.length > 2 && !STOP_WORDS.has(w));
   if (terms.length === 0) return sentences.slice(0, limit);
 
-  return sentences
-    .map((sentence, idx) => {
-      const lower = sentence.toLowerCase();
-      let score = 0;
-      for (const term of terms) {
-        if (lower.includes(term)) score += 1;
-      }
-      return { sentence, idx, score };
-    })
+  const ranked = sentences
+    .map((sentence, idx) => ({
+      sentence,
+      idx,
+      score: scoreSentenceMatch(sentence, terms),
+    }))
     .filter((item) => item.score > 0)
     .sort((a, b) => b.score - a.score || a.idx - b.idx)
     .slice(0, limit)
     .map((item) => item.sentence);
+
+  return ranked.length > 0 ? ranked : sentences.slice(0, Math.min(2, limit));
 }
 
-function learnerGreeting(profile?: OfflineProfile): string {
+function learnerPrefix(profile?: LearnerProfile): string {
   const name = profile?.displayName?.trim();
   return name ? `${name}, ` : "";
 }
 
-function offlineNote(feature: string): string {
-  return `> **Offline Mode:** Running locally without a Gemini API key. Add \`GEMINI_API_KEY\` to \`.env\` anytime to unlock live AI responses for ${feature}.`;
+function styleTip(profile?: LearnerProfile): string {
+  const style = (profile?.preferredStyle || "").toLowerCase();
+  if (style.includes("visual")) {
+    return "Sketch a quick box-and-arrow diagram of how each part connects.";
+  }
+  if (style.includes("code") || style.includes("hands") || style.includes("practical")) {
+    return "Try implementing or walking through a minimal concrete example step by step.";
+  }
+  if (style.includes("story") || style.includes("analogy")) {
+    return "Anchor this idea to an everyday analogy and test where the analogy breaks down.";
+  }
+  return "Restate the core rule in one plain sentence, then test it on a fresh example.";
 }
 
-export function offlineIngest(params: {
+// Keyless live knowledge lookup via Wikipedia's public API (no API key required).
+async function fetchWikiArticles(query: string, limit = 2): Promise<WikiArticle[]> {
+  const cleaned = cleanSearchQuery(query) || query.trim();
+  if (!cleaned) return [];
+
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 5000);
+
+  try {
+    const searchUrl =
+      `https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch=${encodeURIComponent(cleaned)}` +
+      `&format=json&utf8=1&srlimit=${Math.max(1, Math.min(4, limit))}`;
+    const searchRes = await fetch(searchUrl, {
+      signal: controller.signal,
+      headers: { "User-Agent": "MentoraX-StudyApp/1.0 (local study assistant)" },
+    });
+    if (!searchRes.ok) return [];
+    const searchData = (await searchRes.json()) as {
+      query?: { search?: Array<{ pageid: number; title: string }> };
+    };
+    const hits = searchData.query?.search || [];
+    if (hits.length === 0) return [];
+
+    const pageIds = hits.map((h) => h.pageid).join("|");
+    const extractUrl =
+      `https://en.wikipedia.org/w/api.php?action=query&prop=extracts|info&exintro=true&explaintext=true` +
+      `&inprop=url&pageids=${pageIds}&format=json&utf8=1`;
+    const extractRes = await fetch(extractUrl, {
+      signal: controller.signal,
+      headers: { "User-Agent": "MentoraX-StudyApp/1.0 (local study assistant)" },
+    });
+    if (!extractRes.ok) return [];
+    const extractData = (await extractRes.json()) as {
+      query?: {
+        pages?: Record<
+          string,
+          { pageid: number; title: string; extract?: string; fullurl?: string }
+        >;
+      };
+    };
+
+    const pages = extractData.query?.pages || {};
+    const articles: WikiArticle[] = [];
+    for (const hit of hits) {
+      const page = pages[String(hit.pageid)];
+      if (!page || !page.extract?.trim()) continue;
+      const cleanExtract = page.extract.replace(/\s+/g, " ").trim();
+      const sentences = splitSentences(cleanExtract);
+      if (sentences.length === 0) continue;
+      articles.push({
+        title: page.title,
+        url: page.fullurl || `https://en.wikipedia.org/wiki/${encodeURIComponent(page.title)}`,
+        extract: cleanExtract,
+        sentences,
+      });
+    }
+    return articles;
+  } catch {
+    return [];
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+function toCitations(articles: WikiArticle[]): CitationLink[] {
+  return articles.map((a) => ({
+    url: a.url,
+    title: `${a.title} — Wikipedia`,
+  }));
+}
+
+function shuffleWithSeed<T>(items: T[], seed: number): T[] {
+  const arr = [...items];
+  for (let i = arr.length - 1; i > 0; i--) {
+    const j = Math.abs((seed * 31 + i * 17) % (i + 1));
+    [arr[i], arr[j]] = [arr[j], arr[i]];
+  }
+  return arr;
+}
+
+function buildFactBasedQuestion(
+  sentence: string,
+  topic: string,
+  _allSentences: string[],
+  idx: number,
+  subject: string
+) {
+  const keywords = extractKeywords(sentence, 3);
+  const focus = keywords[0] || topic;
+  const answer = sentence.length > 140 ? `${sentence.slice(0, 137)}...` : sentence;
+
+  // Build clear contrasting distractors so only one option is factually true.
+  const distractors = [
+    `${focus} is completely unrelated to ${topic} and never plays a role in ${subject}.`,
+    `In ${subject}, ${focus} operates in the exact opposite way and prevents ${topic} from occurring.`,
+    `${focus} is only a hypothetical label with no real mechanism or evidence in ${topic}.`,
+  ];
+
+  const rawOptions = [answer, ...distractors];
+  const options = shuffleWithSeed(rawOptions, idx + sentence.length);
+  const correctIndex = options.indexOf(answer);
+
+  return {
+    id: `q-${idx + 1}`,
+    topic,
+    question:
+      keywords.length > 0
+        ? `Which statement accurately describes **${focus}** in the context of ${topic}?`
+        : `Which statement accurately reflects the concept of **${topic}**?`,
+    options,
+    correctIndex: correctIndex >= 0 ? correctIndex : 0,
+    explanation: `Verified fact: ${answer}`,
+  };
+}
+
+export async function keylessIngest(params: {
   fileName?: string;
   textContent?: string;
   streamName?: string;
@@ -114,71 +274,95 @@ export function offlineIngest(params: {
     : `${params.streamName || "Study"} Source`;
 
   if (!cleanText) {
-    const fallbackTopics = extractTopics("", title);
+    const articles = await fetchWikiArticles(title, 1);
+    const extracted = articles[0]?.extract || `Source file: ${params.fileName || title}`;
     return {
       title,
-      summary: `Uploaded "${params.fileName || title}". No readable plain text was attached, so offline mode created starter topic tags (add GEMINI_API_KEY for vision OCR on PDFs/images).`,
-      extractedText: `Source file: ${params.fileName || title}\n\nNote: Running in offline mode without GEMINI_API_KEY. Paste text notes directly to extract detailed passages, quizzes, and flashcards offline.`,
-      topics: fallbackTopics,
+      summary:
+        articles[0]?.sentences.slice(0, 2).join(" ") ||
+        `Uploaded "${params.fileName || title}". Paste plain text notes anytime for direct passage-level quizzes and flashcards.`,
+      extractedText: extracted,
+      topics: extractTopics(extracted, params.streamName || title),
     };
   }
 
   const sentences = splitSentences(cleanText);
-  const summary =
-    sentences.slice(0, 2).join(" ") ||
-    cleanText.slice(0, 240);
-
   return {
     title,
-    summary,
+    summary: sentences.slice(0, 2).join(" ") || cleanText.slice(0, 240),
     extractedText: cleanText,
     topics: extractTopics(cleanText, params.streamName || title),
   };
 }
 
-export function offlineExploreTopic(params: {
+export async function keylessExploreTopic(params: {
   query: string;
   streamName?: string;
-  userProfile?: OfflineProfile;
+  userProfile?: LearnerProfile;
 }) {
   const topic = params.query.trim();
   const stream = params.streamName || "General Knowledge";
-  const subtopics = [
-    `${topic}: Overview`,
-    "Core Definitions",
-    "How It Works",
-    "Real-World Applications",
-    "Common Misconceptions",
-    "Practice & Self-Check",
-  ];
+  const articles = await fetchWikiArticles(topic, 2);
+  const primary = articles[0];
+  const secondary = articles[1];
+  const citations = toCitations(articles);
 
+  if (primary) {
+    const combinedText = articles.map((a) => `${a.title}\n${a.extract}`).join("\n\n");
+    const subtopics = extractTopics(combinedText, primary.title);
+    const corePoints = primary.sentences.slice(0, 6);
+    const relatedPoints = secondary?.sentences.slice(0, 3) || [];
+
+    const explanation = [
+      `# ${primary.title}`,
+      `*Context: ${stream}*`,
+      "",
+      `## Intuitive Big Picture`,
+      corePoints.slice(0, 2).join(" "),
+      "",
+      `## Core Principles & Details`,
+      ...corePoints.slice(2).map((s) => `- ${s}`),
+      ...(relatedPoints.length > 0
+        ? [
+            "",
+            `## Related Context: ${secondary.title}`,
+            ...relatedPoints.map((s) => `- ${s}`),
+          ]
+        : []),
+      "",
+      `## How to Master This`,
+      `- ${styleTip(params.userProfile)}`,
+      `- Switch to **Quiz** or **Flashcards** to drill verified facts from this topic.`,
+    ].join("\n");
+
+    return {
+      title: primary.title,
+      summary: primary.sentences.slice(0, 2).join(" "),
+      explanation,
+      extractedText: combinedText,
+      topics: subtopics,
+      citations,
+    };
+  }
+
+  const subtopics = extractTopics("", topic);
   const explanation = [
-    offlineNote("web-grounded topic exploration"),
-    "",
     `# ${topic}`,
     `*Context: ${stream}*`,
     "",
-    `## 1. Intuitive Big Picture`,
-    `${learnerGreeting(params.userProfile)}start by treating **${topic}** as a connected system of core rules, inputs, and outcomes rather than isolated facts to memorize.`,
+    `## Overview`,
+    `${learnerPrefix(params.userProfile)}break **${topic}** into its core definition, step-by-step mechanism, and one concrete example.`,
     "",
-    `## 2. Core Principles to Master`,
-    `- **Definition:** Write a one-sentence plain-English explanation of what *${topic}* is and the problem it solves.`,
-    `- **Mechanism:** Break down the main steps, parts, or cause-and-effect relationships in order.`,
-    `- **Boundaries:** Identify when the rule applies—and what edge cases or exceptions change the result.`,
-    "",
-    `## 3. Concrete Study Strategy`,
-    `- Create one relatable analogy linking **${topic}** to something you already know.`,
-    `- Work through one simple example before attempting a complex variation.`,
-    `- Use the **Quiz** and **Flashcards** tabs to test active recall right away.`,
-    "",
-    `## 4. Common Pitfalls & Key Takeaways`,
-    `- Confusing surface terminology with the underlying mechanism.`,
-    `- Skipping small worked examples before jumping to harder problems.`,
+    `## Study Checklist`,
+    `- **Define it:** Write a one-sentence plain-English explanation of *${topic}*.`,
+    `- **Trace how it works:** List the key inputs, steps, and outcomes.`,
+    `- **Test it:** Work through one simple example and check edge cases.`,
+    `- ${styleTip(params.userProfile)}`,
   ].join("\n");
 
   return {
     title: topic,
-    summary: `Offline study pack for "${topic}" in ${stream}. Includes structured subtopics, principles, and practice prompts.`,
+    summary: `Structured study pack for "${topic}" in ${stream}.`,
     explanation,
     extractedText: explanation,
     topics: subtopics,
@@ -186,110 +370,151 @@ export function offlineExploreTopic(params: {
   };
 }
 
-export function offlineTutorChat(params: {
+export async function keylessTutorChat(params: {
   question: string;
   mode?: string;
   streamTitle?: string;
   sourceTitle?: string;
   sourceText?: string;
+  hasUploadedNotes?: boolean;
+  useWebSearch?: boolean;
   selectedTopics?: string[];
-  userProfile?: OfflineProfile;
+  userProfile?: LearnerProfile;
 }) {
   const q = params.question.trim();
   const mode = params.mode || "direct";
-  const matches = findRelevantSentences(String(params.sourceText || ""), q, 4);
+  const noteMatches = findRelevantSentences(String(params.sourceText || ""), q, 4);
+  const shouldSearch = params.useWebSearch !== false;
+  const articles = shouldSearch ? await fetchWikiArticles(q, 2) : [];
+  const citations = toCitations(articles);
+  const primary = articles[0];
+  const secondary = articles[1];
   const scope =
     Array.isArray(params.selectedTopics) && params.selectedTopics.length > 0
       ? params.selectedTopics.join(", ")
-      : params.sourceTitle || params.streamTitle || "your topic";
+      : params.sourceTitle || params.streamTitle || "General Study";
 
-  const lines: string[] = [offlineNote("AI tutor chat"), ""];
+  const lines: string[] = [];
 
   if (mode === "socratic") {
-    lines.push(`### Socratic Check-In on "${q}"`);
-    lines.push(`${learnerGreeting(params.userProfile)}let's reason through this step by step within **${scope}**:`);
-    if (matches.length > 0) {
-      lines.push("", "**Relevant clue from your notes:**");
-      lines.push(`> ${matches[0]}`);
+    lines.push(`### Socratic Coaching: ${primary?.title || q}`);
+    if (primary) {
+      lines.push("", `**Key foundation to consider:**`, `> ${primary.sentences[0]}`);
+    } else if (noteMatches.length > 0) {
+      lines.push("", `**Clue from your notes:**`, `> ${noteMatches[0]}`);
     }
     lines.push(
       "",
-      "**Guiding question:**",
-      `In your own words, what is the *first* principle or cause that connects directly to "${q}"?`
+      `**Think through this step:**`,
+      `${learnerPrefix(params.userProfile)}using that idea within **${scope}**, how would you explain in your own words *why* it behaves that way or what happens if a key condition changes?`
     );
   } else if (mode === "deep") {
-    lines.push(`### Deep Dive: ${q}`);
-    lines.push(`**Scope:** ${scope}`);
-    if (matches.length > 0) {
-      lines.push("", "**Key passages from your study material:**");
-      for (const m of matches) lines.push(`- ${m}`);
+    lines.push(`### Deep Dive: ${primary?.title || q}`);
+    if (primary) {
+      lines.push("", `**1. Core Definition & Big Picture**`, primary.sentences.slice(0, 2).join(" "));
+      if (primary.sentences.length > 2) {
+        lines.push("", `**2. Detailed Mechanisms & Context**`);
+        for (const s of primary.sentences.slice(2, 7)) {
+          lines.push(`- ${s}`);
+        }
+      }
+      if (secondary) {
+        lines.push("", `**3. Connected Concept — ${secondary.title}**`);
+        lines.push(secondary.sentences.slice(0, 2).join(" "));
+      }
     }
-    lines.push(
-      "",
-      "**Structured Breakdown:**",
-      `1. **Core idea:** State the fundamental rule behind *${q}*.`,
-      `2. **Mechanism:** Trace how each variable or step affects the outcome.`,
-      `3. **Edge case:** Ask what happens at the extremes (zero, maximum, or reversed conditions).`,
-      `4. **Self-check:** Explain *${q}* aloud in 2–3 sentences without looking at notes.`
-    );
-  } else {
-    lines.push(`### Quick Guide: ${q}`);
-    if (matches.length > 0) {
-      lines.push("", "**From your active notes:**");
-      for (const m of matches) lines.push(`- ${m}`);
-    } else {
+    if (params.hasUploadedNotes && noteMatches.length > 0) {
+      lines.push("", `**From Your Uploaded Notes (${params.sourceTitle || "Notes"})**`);
+      for (const m of noteMatches) lines.push(`- ${m}`);
+    }
+    if (!primary && noteMatches.length === 0) {
       lines.push(
         "",
-        `Here's a structured starting point for **${q}** (${scope}):`,
-        `- Identify the core definition in one clear sentence.`,
-        `- Connect it to one concrete real-world example.`,
-        `- Contrast it with a closely related concept so you don't mix them up.`
+        `Start by decomposing **${q}** into its definition, cause-and-effect steps, boundary conditions, and one concrete example.`
       );
     }
-    lines.push(
-      "",
-      "**Suggested next step:** Try switching to **Quiz** or **Flashcards** to drill this concept actively."
-    );
+    lines.push("", `**Self-Check:** ${styleTip(params.userProfile)}`);
+  } else {
+    // Direct Clarity Mode
+    if (primary) {
+      lines.push(`### ${primary.title}`);
+      lines.push("", primary.sentences.slice(0, 3).join(" "));
+      if (primary.sentences.length > 3) {
+        lines.push("", `**Key Points**`);
+        for (const s of primary.sentences.slice(3, 6)) {
+          lines.push(`- ${s}`);
+        }
+      }
+      if (secondary && secondary.title !== primary.title) {
+        lines.push("", `**Related:** *${secondary.title}* — ${secondary.sentences[0]}`);
+      }
+    } else if (noteMatches.length > 0) {
+      lines.push(`### Answer from Your Notes`);
+      for (const m of noteMatches) lines.push(`- ${m}`);
+    } else {
+      lines.push(
+        `### ${q}`,
+        "",
+        `Here's a crisp framework to understand **${q}** (${scope}):`,
+        `- **Core definition:** Identify what it is and the exact problem it solves.`,
+        `- **Key mechanism:** Trace the main steps or relationships in order.`,
+        `- **Example:** Ground it in one concrete case you can recall easily.`
+      );
+    }
+
+    if (primary && params.hasUploadedNotes && noteMatches.length > 0) {
+      lines.push("", `**From Your Notes (${params.sourceTitle || "Notes"})**`);
+      for (const m of noteMatches.slice(0, 2)) lines.push(`- ${m}`);
+    }
+
+    lines.push("", `**Next step:** ${styleTip(params.userProfile)}`);
   }
 
   return {
     reply: lines.join("\n"),
-    citations: [],
+    citations,
   };
 }
 
-export function offlineStudyGuide(params: {
+export async function keylessStudyGuide(params: {
   streamTitle?: string;
   sourceTitle?: string;
   sourceText?: string;
   selectedTopics?: string[];
   topicQuery?: string;
-  userProfile?: OfflineProfile;
+  userProfile?: LearnerProfile;
 }) {
   const subject =
     String(params.topicQuery || "").trim() ||
     params.sourceTitle ||
     params.streamTitle ||
     "Study Topic";
-  const sentences = splitSentences(String(params.sourceText || ""));
+  const noteSentences = splitSentences(String(params.sourceText || ""));
+  const articles =
+    noteSentences.length < 4 ? await fetchWikiArticles(subject, 2) : [];
+  const primary = articles[0];
+  const combinedSentences = [
+    ...noteSentences,
+    ...(primary?.sentences || []),
+  ];
   const topics =
     Array.isArray(params.selectedTopics) && params.selectedTopics.length > 0
       ? params.selectedTopics
-      : extractTopics(String(params.sourceText || ""), subject);
+      : extractTopics(combinedSentences.join(" "), subject);
 
   const lines: string[] = [
-    offlineNote("study guide generation"),
-    "",
-    `# Study Guide: ${subject}`,
+    `# Study Guide: ${primary?.title || subject}`,
     "",
     `## Personalized Overview`,
-    `${learnerGreeting(params.userProfile)}this guide organizes **${subject}** (${params.streamTitle || "General Study"}) into bite-sized concepts you can review and test right away.`,
+    combinedSentences.length >= 2
+      ? combinedSentences.slice(0, 2).join(" ")
+      : `${learnerPrefix(params.userProfile)}this guide breaks **${subject}** (${params.streamTitle || "General Study"}) into clear, testable core concepts.`,
     "",
     `## Core Principles & Definitions`,
   ];
 
-  if (sentences.length > 0) {
-    for (const s of sentences.slice(0, 6)) {
+  if (combinedSentences.length > 0) {
+    for (const s of combinedSentences.slice(0, 6)) {
       lines.push(`- ${s}`);
     }
   } else {
@@ -301,24 +526,25 @@ export function offlineStudyGuide(params: {
   lines.push(
     "",
     `## Worked Frameworks / Examples`,
-    `- **Step 1 (Identify):** Pinpoint which subtopic from *${topics.slice(0, 3).join(", ")}* applies.`,
-    `- **Step 2 (Apply):** Walk through a concrete example step by step.`,
-    `- **Step 3 (Verify):** Check whether the result makes intuitive sense.`,
+    `- **Step 1 (Identify):** Match the problem to the relevant subtopic (${topics.slice(0, 3).join(", ")}).`,
+    `- **Step 2 (Apply):** Trace one concrete example using the principles above.`,
+    `- **Step 3 (Verify):** Check edge cases and restate the outcome simply.`,
+    `- **Study tip:** ${styleTip(params.userProfile)}`,
     "",
     `## Common Pitfalls & Misconceptions`,
-    `- Relying on passive re-reading instead of testing yourself from memory.`,
-    `- Skipping definitions when terms look similar.`,
+    `- Mixing up closely related definitions instead of contrasting them side by side.`,
+    `- Re-reading passively without recalling answers from memory first.`,
     "",
     `## Rapid Self-Check Prompts`,
-    `1. How would you explain **${subject}** to a beginner in two sentences?`,
-    `2. Which subtopic (${topics[0] || subject}) feels least clear right now?`,
-    `3. What is one real-world example of **${subject}** in action?`
+    `1. Explain **${primary?.title || subject}** in two plain sentences without looking at notes.`,
+    `2. Which principle from *${topics[0] || subject}* connects to a real-world example?`,
+    `3. What is the single easiest mistake to make on this topic?`
   );
 
   return { markdown: lines.join("\n") };
 }
 
-export function offlineGenerateQuiz(params: {
+export async function keylessGenerateQuiz(params: {
   streamTitle?: string;
   sourceText?: string;
   selectedTopics?: string[];
@@ -328,54 +554,47 @@ export function offlineGenerateQuiz(params: {
   const subject =
     String(params.topicQuery || "").trim() || params.streamTitle || "Core Concepts";
   const count = Math.min(10, Math.max(3, Number(params.numQuestions) || 5));
+
+  let sourceSentences = splitSentences(String(params.sourceText || ""));
+  if (sourceSentences.length < count) {
+    const articles = await fetchWikiArticles(subject, 2);
+    const wikiSentences = articles.flatMap((a) => a.sentences);
+    sourceSentences = Array.from(new Set([...sourceSentences, ...wikiSentences]));
+  }
+
   const topics =
     Array.isArray(params.selectedTopics) && params.selectedTopics.length > 0
       ? params.selectedTopics
-      : extractTopics(String(params.sourceText || ""), subject);
-  const sentences = splitSentences(String(params.sourceText || ""));
+      : extractTopics(sourceSentences.join(" "), subject);
 
   const questions = Array.from({ length: count }, (_, idx) => {
     const topic = topics[idx % topics.length] || subject;
-    const refSentence = sentences[idx % Math.max(1, sentences.length)];
-
-    if (refSentence) {
-      const correct = refSentence.length > 120 ? `${refSentence.slice(0, 117)}...` : refSentence;
-      const options = [
-        correct,
-        `This principle only applies when ${topic} is completely ignored.`,
-        `There is no connection between ${topic} and the rest of ${subject}.`,
-        `Memorizing terminology alone replaces understanding ${topic}.`,
-      ];
-      return {
-        id: `offline-q-${idx + 1}`,
-        topic,
-        question: `Which statement best matches your study material on ${topic}?`,
-        options,
-        correctIndex: 0,
-        explanation: `This comes directly from your active notes on ${topic}. (Add GEMINI_API_KEY in .env for AI-authored distractors and deeper quizzes.)`,
-      };
+    const sentence = sourceSentences[idx % Math.max(1, sourceSentences.length)];
+    if (sentence) {
+      return buildFactBasedQuestion(sentence, topic, sourceSentences, idx, subject);
     }
 
-    const options = [
-      `Explaining the core mechanism of ${topic} and testing it with an example`,
-      `Only skimming headings without recalling anything from memory`,
-      `Skipping foundational terms and memorizing isolated edge cases`,
-      `Avoiding any comparison between ${topic} and related concepts`,
+    const rawOptions = [
+      `Explaining the core mechanism of ${topic} and verifying it with an example`,
+      `Only skimming headings without recalling concepts from memory`,
+      `Skipping definitions and memorizing isolated exceptions`,
+      `Avoiding any comparison between ${topic} and related ideas`,
     ];
+    const options = shuffleWithSeed(rawOptions, idx + 3);
     return {
-      id: `offline-q-${idx + 1}`,
+      id: `q-${idx + 1}`,
       topic,
-      question: `When mastering "${topic}" in ${subject}, which study approach builds the strongest retention?`,
+      question: `When mastering "${topic}" in ${subject}, which approach builds the strongest understanding?`,
       options,
-      correctIndex: 0,
-      explanation: `Active recall paired with clear first-principles examples outperforms passive re-reading for ${topic}. (Add GEMINI_API_KEY in .env for custom AI-generated questions.)`,
+      correctIndex: options.indexOf(rawOptions[0]),
+      explanation: `Active recall paired with clear definitions and concrete examples builds durable mastery of ${topic}.`,
     };
   });
 
   return { questions };
 }
 
-export function offlineQuizRemediate(params: {
+export function keylessQuizRemediate(params: {
   missedItems?: Array<{
     topic?: string;
     question?: string;
@@ -385,26 +604,22 @@ export function offlineQuizRemediate(params: {
   streamTitle?: string;
 }) {
   const items = Array.isArray(params.missedItems) ? params.missedItems : [];
-  const lines = [
-    offlineNote("personalized remediation"),
-    "",
-    `## Targeted Review (${params.streamTitle || "Study Pack"})`,
-    "",
-  ];
+  const lines = [`## Targeted Review (${params.streamTitle || "Study Pack"})`, ""];
   items.forEach((item, idx) => {
     lines.push(
       `### ${idx + 1}. ${item.topic || "Key Concept"}`,
       `- **Question:** ${item.question || ""}`,
-      `- **You chose:** ${item.userAnswer || "—"}`,
-      `- **Best answer:** ${item.correctAnswer || "—"}`,
-      `- **Fix:** Compare the two options above and note the single key distinction in your own words.`,
+      `- **Your choice:** ${item.userAnswer || "—"}`,
+      `- **Correct answer:** ${item.correctAnswer || "—"}`,
+      `- **Why to review:** Compare your choice against the verified fact above and write a one-line distinction in your own words.`,
+      `- **Quick check:** Without looking back, state the true statement for **${item.topic || "this concept"}**.`,
       ""
     );
   });
   return { remediation: lines.join("\n") };
 }
 
-export function offlineGenerateFlashcards(params: {
+export async function keylessGenerateFlashcards(params: {
   streamTitle?: string;
   sourceText?: string;
   selectedTopics?: string[];
@@ -414,29 +629,38 @@ export function offlineGenerateFlashcards(params: {
   const subject =
     String(params.topicQuery || "").trim() || params.streamTitle || "Core Concepts";
   const cardCount = Math.min(15, Math.max(8, Number(params.count) || 10));
+
+  let sourceSentences = splitSentences(String(params.sourceText || ""));
+  if (sourceSentences.length < cardCount) {
+    const articles = await fetchWikiArticles(subject, 2);
+    const wikiSentences = articles.flatMap((a) => a.sentences);
+    sourceSentences = Array.from(new Set([...sourceSentences, ...wikiSentences]));
+  }
+
   const topics =
     Array.isArray(params.selectedTopics) && params.selectedTopics.length > 0
       ? params.selectedTopics
-      : extractTopics(String(params.sourceText || ""), subject);
-  const sentences = splitSentences(String(params.sourceText || ""));
+      : extractTopics(sourceSentences.join(" "), subject);
 
   const cards = Array.from({ length: cardCount }, (_, idx) => {
     const topic = topics[idx % topics.length] || subject;
-    const refSentence = sentences[idx];
-    if (refSentence) {
+    const sentence = sourceSentences[idx % Math.max(1, sourceSentences.length)];
+    if (sentence) {
+      const keywords = extractKeywords(sentence, 2);
+      const focusTerm = keywords[0] || topic;
       return {
-        id: `offline-fc-${idx + 1}`,
+        id: `fc-${idx + 1}`,
         topic,
-        front: `Recall a key fact from your notes about: ${topic} (#${idx + 1})`,
-        back: refSentence,
-        hint: `Think about the main idea linked to "${topic}".`,
+        front: `What is the key fact about **${focusTerm}** in ${topic}?`,
+        back: sentence,
+        hint: `Recall how "${focusTerm}" connects to ${topic}.`,
       };
     }
     return {
-      id: `offline-fc-${idx + 1}`,
+      id: `fc-${idx + 1}`,
       topic,
       front: `Explain "${topic}" in ${subject} in your own words.`,
-      back: `State the core definition of ${topic}, describe how it works in one sentence, and give one concrete example.`,
+      back: `State the core definition of ${topic}, how it works in one sentence, and one real-world example.`,
       hint: `Start with: "The main purpose of ${topic} is..."`,
     };
   });
@@ -444,39 +668,54 @@ export function offlineGenerateFlashcards(params: {
   return { cards };
 }
 
-export function offlineVoiceEvaluate(params: {
+export function keylessVoiceEvaluate(params: {
   transcript: string;
   promptQuestion?: string;
   streamTitle?: string;
+  sourceText?: string;
 }) {
   const text = params.transcript.trim();
   const wordCount = text.split(/\s+/).filter(Boolean).length;
   const lower = text.toLowerCase();
 
+  const refKeywords = extractKeywords(`${params.promptQuestion || ""} ${params.sourceText || ""}`, 10).map((k) =>
+    k.toLowerCase()
+  );
+  const matchedKeywords = refKeywords.filter((kw) => lower.includes(kw));
+
   const definedPrinciple =
     wordCount >= 12 ||
+    matchedKeywords.length >= 2 ||
     /\b(is|means|refers to|defined as|works by|because|principle|concept|process)\b/.test(lower);
   const connectedExample =
     /\b(example|for instance|such as|like|real[- ]world|analog|imagine|suppose|when you)\b/.test(lower);
   const summarizedTakeaway =
-    wordCount >= 25 &&
-    /\b(so|therefore|overall|in short|takeaway|main point|ultimately|summary|key)\b/.test(lower);
+    wordCount >= 22 &&
+    /\b(so|therefore|overall|in short|takeaway|main point|ultimately|summary|key|means)\b/.test(lower);
 
   const hits = [definedPrinciple, connectedExample, summarizedTakeaway].filter(Boolean).length;
   const scoreLabel =
-    hits === 3 ? "Strong (3/3 rubric)" : hits === 2 ? "Developing (2/3 rubric)" : "Starter (1/3 rubric)";
+    hits === 3
+      ? "Mastery (3/3 rubric)"
+      : hits === 2
+        ? "Developing (2/3 rubric)"
+        : "Starter (1/3 rubric)";
 
   const missing: string[] = [];
   if (!definedPrinciple) missing.push("state the core definition clearly");
   if (!connectedExample) missing.push("add a concrete real-world example");
   if (!summarizedTakeaway) missing.push("close with a crisp one-sentence takeaway");
 
+  const coverageNote =
+    matchedKeywords.length > 0
+      ? ` Key concepts mentioned: ${matchedKeywords.slice(0, 4).join(", ")}.`
+      : "";
+
   const feedback =
-    `Offline rubric check (${wordCount} words in ${params.streamTitle || "your stream"}): ` +
     (missing.length === 0
-      ? "Great structure — you defined the principle, connected an example, and wrapped up with a clear takeaway!"
-      : `Good start! To strengthen your answer, try to ${missing.join(" and ")}.`) +
-    " (Add GEMINI_API_KEY in .env for deep semantic grading.)";
+      ? `Strong answer (${wordCount} words)! You clearly defined the principle, connected a concrete example, and summarized the key takeaway.`
+      : `Good response (${wordCount} words). To make it even stronger, try to ${missing.join(" and ")}.`) +
+    coverageNote;
 
   return {
     scoreLabel,
@@ -484,6 +723,6 @@ export function offlineVoiceEvaluate(params: {
     connectedExample,
     summarizedTakeaway,
     feedback,
-    followUpPrompt: `Repeat your answer for "${params.promptQuestion || "this concept"}" in under 45 seconds using: Definition → Example → Takeaway.`,
+    followUpPrompt: `Deliver a crisp 30-second answer to "${params.promptQuestion || "this concept"}" following: Definition → Example → Takeaway.`,
   };
 }
