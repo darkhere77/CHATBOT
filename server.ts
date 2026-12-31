@@ -4,6 +4,16 @@ import path from "node:path";
 import fs from "node:fs";
 import { fileURLToPath } from "node:url";
 import { GoogleGenAI } from "@google/genai";
+import {
+  offlineExploreTopic,
+  offlineGenerateFlashcards,
+  offlineGenerateQuiz,
+  offlineIngest,
+  offlineQuizRemediate,
+  offlineStudyGuide,
+  offlineTutorChat,
+  offlineVoiceEvaluate,
+} from "./server-offline.ts";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -23,6 +33,11 @@ interface UserPersonalizationPayload {
 interface CitationLink {
   url: string;
   title: string;
+}
+
+function hasGeminiKey(): boolean {
+  const apiKey = process.env.GEMINI_API_KEY?.trim();
+  return Boolean(apiKey && apiKey !== "MY_GEMINI_API_KEY");
 }
 
 function getAiClient(): GoogleGenAI {
@@ -217,10 +232,14 @@ async function startServer() {
   app.use(express.json({ limit: "25mb" }));
 
   app.get("/api/health", (_req, res) => {
-    const hasKey = Boolean(
-      process.env.GEMINI_API_KEY && process.env.GEMINI_API_KEY !== "MY_GEMINI_API_KEY"
-    );
-    res.json({ ok: true, geminiConfigured: hasKey, model: MODEL_ID, brand: "MentoraX" });
+    const hasKey = hasGeminiKey();
+    res.json({
+      ok: true,
+      geminiConfigured: hasKey,
+      mode: hasKey ? "gemini" : "offline",
+      model: MODEL_ID,
+      brand: "MentoraX",
+    });
   });
 
   // 1. Document Ingestion (Text, PDF, or Image with Vision OCR + Topic Extraction)
@@ -229,6 +248,11 @@ async function startServer() {
       const { fileName, mimeType, textContent, base64Data, streamName, userProfile } = req.body ?? {};
       if (!textContent && !base64Data) {
         res.status(400).json({ error: "Provide textContent or base64Data to ingest a study source." });
+        return;
+      }
+
+      if (!hasGeminiKey()) {
+        res.json(offlineIngest({ fileName, textContent, streamName }));
         return;
       }
 
@@ -335,6 +359,11 @@ async function startServer() {
         return;
       }
 
+      if (!hasGeminiKey()) {
+        res.json(offlineExploreTopic({ query: topicQuery, streamName, userProfile }));
+        return;
+      }
+
       const ai = getAiClient();
       const personalization = buildPersonalizationInstruction(userProfile);
 
@@ -433,6 +462,21 @@ async function startServer() {
         return;
       }
 
+      if (!hasGeminiKey()) {
+        res.json(
+          offlineTutorChat({
+            question: String(question),
+            mode,
+            streamTitle,
+            sourceTitle,
+            sourceText,
+            selectedTopics,
+            userProfile,
+          })
+        );
+        return;
+      }
+
       const ai = getAiClient();
       const contextSlice = buildContextSlice(
         String(sourceText),
@@ -519,6 +563,20 @@ async function startServer() {
         userProfile,
       } = req.body ?? {};
 
+      if (!hasGeminiKey()) {
+        res.json(
+          offlineStudyGuide({
+            streamTitle,
+            sourceTitle,
+            sourceText,
+            selectedTopics,
+            topicQuery,
+            userProfile,
+          })
+        );
+        return;
+      }
+
       const ai = getAiClient();
       const contextSlice = buildContextSlice(
         String(sourceText),
@@ -574,6 +632,19 @@ async function startServer() {
         numQuestions = 5,
         userProfile,
       } = req.body ?? {};
+
+      if (!hasGeminiKey()) {
+        res.json(
+          offlineGenerateQuiz({
+            streamTitle,
+            sourceText,
+            selectedTopics,
+            topicQuery,
+            numQuestions,
+          })
+        );
+        return;
+      }
 
       const ai = getAiClient();
       const contextSlice = buildContextSlice(
@@ -674,6 +745,11 @@ async function startServer() {
         return;
       }
 
+      if (!hasGeminiKey()) {
+        res.json(offlineQuizRemediate({ missedItems, streamTitle }));
+        return;
+      }
+
       const ai = getAiClient();
       const contextSlice = buildContextSlice(String(sourceText), [], 12000);
       const personalization = buildPersonalizationInstruction(userProfile);
@@ -721,6 +797,19 @@ async function startServer() {
         count = 10,
         userProfile,
       } = req.body ?? {};
+
+      if (!hasGeminiKey()) {
+        res.json(
+          offlineGenerateFlashcards({
+            streamTitle,
+            sourceText,
+            selectedTopics,
+            topicQuery,
+            count,
+          })
+        );
+        return;
+      }
 
       const ai = getAiClient();
       const contextSlice = buildContextSlice(
@@ -810,6 +899,17 @@ async function startServer() {
 
       if (!transcript || !String(transcript).trim()) {
         res.status(400).json({ error: "Speak or type your oral explanation before submitting for MentoraX evaluation." });
+        return;
+      }
+
+      if (!hasGeminiKey()) {
+        res.json(
+          offlineVoiceEvaluate({
+            transcript: String(transcript),
+            promptQuestion,
+            streamTitle,
+          })
+        );
         return;
       }
 
