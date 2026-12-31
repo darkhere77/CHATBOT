@@ -1,0 +1,252 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global Default-Deny Catch-All
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Core Primitives
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    // Validation Blueprints
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll([
+        'uid', 'displayName', 'learningLevel', 'preferredStyle',
+        'explanationDepth', 'preferredStream', 'streakDays',
+        'totalSessions', 'quizzesCompleted', 'avgQuizScore',
+        'createdAt', 'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'uid', 'displayName', 'photoURL', 'learningLevel', 'preferredStyle',
+        'explanationDepth', 'primaryGoal', 'preferredStream', 'interests',
+        'customInstructions', 'streakDays', 'totalSessions',
+        'quizzesCompleted', 'avgQuizScore', 'createdAt', 'updatedAt'
+      ])
+      && data.uid == userId
+      && isValidId(data.uid)
+      && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 80
+      && (!('photoURL' in data) || (data.photoURL is string && data.photoURL.size() <= 500))
+      && data.learningLevel in ['High School', 'Undergraduate', 'Graduate', 'Self-Learner', 'Competitive Exam']
+      && data.preferredStyle in ['Step-by-Step', 'Visual & Analogies', 'Concise & Exam-Focused', 'Socratic Coaching', 'Deep Academic']
+      && data.explanationDepth in ['Quick Intuitive', 'Balanced', 'Rigorous & Mathematical']
+      && (!('primaryGoal' in data) || (data.primaryGoal is string && data.primaryGoal.size() <= 240))
+      && data.preferredStream in ['science', 'commerce', 'coding', 'humanities']
+      && (!('interests' in data) || (
+        data.interests is list
+        && data.interests.size() <= 10
+        && (data.interests.size() == 0 || (data.interests[0] is string && data.interests[0].size() <= 50))
+      ))
+      && (!('customInstructions' in data) || (data.customInstructions is string && data.customInstructions.size() <= 600))
+      && data.streakDays is int && data.streakDays >= 0 && data.streakDays <= 10000
+      && data.totalSessions is int && data.totalSessions >= 0 && data.totalSessions <= 100000
+      && data.quizzesCompleted is int && data.quizzesCompleted >= 0 && data.quizzesCompleted <= 100000
+      && data.avgQuizScore is number && data.avgQuizScore >= 0 && data.avgQuizScore <= 100
+      && data.createdAt is timestamp
+      && data.updatedAt is timestamp;
+    }
+
+    function isValidPrivateAccount(data, userId) {
+      return data.keys().hasAll(['uid', 'email', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'email', 'createdAt', 'updatedAt'])
+        && data.uid == userId
+        && isValidId(data.uid)
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 200
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidChatThread(data, userId) {
+      return data.keys().hasAll(['ownerId', 'title', 'streamId', 'useWebSearch', 'messageCount', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'title', 'streamId', 'topicScope', 'useWebSearch', 'messageCount', 'createdAt', 'updatedAt'])
+        && data.ownerId == userId
+        && isValidId(data.ownerId)
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 140
+        && data.streamId in ['science', 'commerce', 'coding', 'humanities']
+        && (!('topicScope' in data) || (data.topicScope is string && data.topicScope.size() <= 200))
+        && data.useWebSearch is bool
+        && data.messageCount is int && data.messageCount >= 0 && data.messageCount <= 500
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidChatMessage(data, userId) {
+      return data.keys().hasAll(['ownerId', 'role', 'content', 'mode', 'createdAt'])
+        && data.keys().hasOnly(['ownerId', 'role', 'content', 'mode', 'citations', 'createdAt'])
+        && data.ownerId == userId
+        && isValidId(data.ownerId)
+        && data.role in ['user', 'assistant']
+        && data.content is string && data.content.size() >= 1 && data.content.size() <= 40000
+        && data.mode in ['direct', 'socratic', 'deep']
+        && (!('citations' in data) || (
+          data.citations is list
+          && data.citations.size() <= 10
+          && (data.citations.size() == 0 || data.citations[0] is map)
+        ))
+        && data.createdAt is timestamp;
+    }
+
+    function isValidHistoryEntry(data, userId) {
+      return data.keys().hasAll(['ownerId', 'title', 'streamId', 'kind', 'meta', 'createdAt'])
+        && data.keys().hasOnly(['ownerId', 'title', 'streamId', 'kind', 'meta', 'scorePct', 'durationMinutes', 'createdAt'])
+        && data.ownerId == userId
+        && isValidId(data.ownerId)
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 160
+        && data.streamId in ['science', 'commerce', 'coding', 'humanities']
+        && data.kind in ['voice', 'tutor', 'quiz', 'guide', 'flashcards', 'document', 'topic']
+        && data.meta is string && data.meta.size() >= 1 && data.meta.size() <= 160
+        && (!('scorePct' in data) || (data.scorePct is number && data.scorePct >= 0 && data.scorePct <= 100))
+        && (!('durationMinutes' in data) || (data.durationMinutes is int && data.durationMinutes >= 0 && data.durationMinutes <= 600))
+        && data.createdAt is timestamp;
+    }
+
+    function isValidBookmark(data, userId) {
+      return data.keys().hasAll(['ownerId', 'promptText', 'streamId', 'createdAt'])
+        && data.keys().hasOnly(['ownerId', 'promptText', 'streamId', 'createdAt'])
+        && data.ownerId == userId
+        && isValidId(data.ownerId)
+        && data.promptText is string && data.promptText.size() >= 1 && data.promptText.size() <= 500
+        && data.streamId in ['science', 'commerce', 'coding', 'humanities']
+        && data.createdAt is timestamp;
+    }
+
+    // Users Collection (Non-PII Profile & Preferences)
+    match /users/{userId} {
+      allow get: if isValidId(userId) && isOwner(userId);
+      allow list: if isSignedIn() && existing().uid == request.auth.uid;
+      allow create: if isValidId(userId)
+        && isVerifiedUser()
+        && isOwner(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(userId)
+        && isVerifiedUser()
+        && isOwner(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'displayName', 'photoURL', 'learningLevel', 'preferredStyle',
+          'explanationDepth', 'primaryGoal', 'preferredStream', 'interests',
+          'customInstructions', 'streakDays', 'totalSessions',
+          'quizzesCompleted', 'avgQuizScore', 'updatedAt'
+        ]);
+      allow delete: if isValidId(userId) && isOwner(userId);
+
+      // Split Private PII Subcollection (email)
+      match /private/{docId} {
+        allow get: if isValidId(userId) && docId == 'account' && isOwner(userId);
+        allow list: if false;
+        allow create: if isValidId(userId)
+          && docId == 'account'
+          && isVerifiedUser()
+          && isOwner(userId)
+          && isValidPrivateAccount(incoming(), userId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isValidId(userId)
+          && docId == 'account'
+          && isVerifiedUser()
+          && isOwner(userId)
+          && isValidPrivateAccount(incoming(), userId)
+          && incoming().uid == existing().uid
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['email', 'updatedAt']);
+        allow delete: if isValidId(userId) && docId == 'account' && isOwner(userId);
+      }
+
+      // ChatGPT-style Conversation Threads
+      match /chats/{chatId} {
+        allow get: if isValidId(userId) && isValidId(chatId) && isOwner(userId);
+        allow list: if isValidId(userId) && isOwner(userId) && existing().ownerId == request.auth.uid;
+        allow create: if isValidId(userId) && isValidId(chatId)
+          && isVerifiedUser()
+          && isOwner(userId)
+          && isValidChatThread(incoming(), userId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isValidId(userId) && isValidId(chatId)
+          && isVerifiedUser()
+          && isOwner(userId)
+          && isValidChatThread(incoming(), userId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'title', 'streamId', 'topicScope', 'useWebSearch', 'messageCount', 'updatedAt'
+          ]);
+        allow delete: if isValidId(userId) && isValidId(chatId) && isOwner(userId);
+
+        // Messages Subcollection (Master Gate checks parent chat existence)
+        match /messages/{messageId} {
+          allow get: if isValidId(userId) && isValidId(chatId) && isValidId(messageId)
+            && isOwner(userId)
+            && exists(/databases/$(database)/documents/users/$(userId)/chats/$(chatId));
+          allow list: if isValidId(userId) && isValidId(chatId)
+            && isOwner(userId)
+            && existing().ownerId == request.auth.uid;
+          allow create: if isValidId(userId) && isValidId(chatId) && isValidId(messageId)
+            && isVerifiedUser()
+            && isOwner(userId)
+            && isValidChatMessage(incoming(), userId)
+            && incoming().createdAt == request.time
+            && exists(/databases/$(database)/documents/users/$(userId)/chats/$(chatId));
+          allow update: if false;
+          allow delete: if isValidId(userId) && isValidId(chatId) && isValidId(messageId) && isOwner(userId);
+        }
+      }
+
+      // Study History Subcollection
+      match /studyHistory/{entryId} {
+        allow get: if isValidId(userId) && isValidId(entryId) && isOwner(userId);
+        allow list: if isValidId(userId) && isOwner(userId) && existing().ownerId == request.auth.uid;
+        allow create: if isValidId(userId) && isValidId(entryId)
+          && isVerifiedUser()
+          && isOwner(userId)
+          && isValidHistoryEntry(incoming(), userId)
+          && incoming().createdAt == request.time;
+        allow update: if false;
+        allow delete: if isValidId(userId) && isValidId(entryId) && isOwner(userId);
+      }
+
+      // Bookmarked Prompts Subcollection
+      match /bookmarks/{bookmarkId} {
+        allow get: if isValidId(userId) && isValidId(bookmarkId) && isOwner(userId);
+        allow list: if isValidId(userId) && isOwner(userId) && existing().ownerId == request.auth.uid;
+        allow create: if isValidId(userId) && isValidId(bookmarkId)
+          && isVerifiedUser()
+          && isOwner(userId)
+          && isValidBookmark(incoming(), userId)
+          && incoming().createdAt == request.time;
+        allow update: if false;
+        allow delete: if isValidId(userId) && isValidId(bookmarkId) && isOwner(userId);
+      }
+    }
+  }
+}

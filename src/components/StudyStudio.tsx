@@ -1,5 +1,14 @@
-import React, { useRef, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import {
+  addChatMessage,
+  createChatThread,
+  deleteChatThread,
+  listChatMessages,
+  updateChatThreadMeta,
+} from "../lib/firebase";
+import {
+  ChatThread,
+  CitationLink,
   FlashcardItem,
   QuizDifficulty,
   QuizQuestion,
@@ -8,20 +17,28 @@ import {
   StudySource,
   TutorMessage,
   TutorMode,
+  UserProfile,
 } from "../types/study";
 import { MarkdownView } from "./MarkdownView";
 
 interface StudyStudioProps {
+  uid: string;
+  userProfile: UserProfile;
   stream: StreamSpec;
   source: StudySource;
   activeTab: StudioTab;
+  chatThreads: ChatThread[];
+  onRefreshThreads: () => Promise<void>;
   onChangeTab: (tab: StudioTab) => void;
   onUpdateSource: (source: StudySource) => void;
   onResetSource: () => void;
+  onOpenProfile: () => void;
   onRecordHistory: (
     title: string,
-    kind: "tutor" | "quiz" | "guide" | "flashcards" | "document",
-    meta: string
+    kind: "tutor" | "quiz" | "guide" | "flashcards" | "document" | "topic",
+    meta: string,
+    scorePct?: number,
+    durationMinutes?: number
   ) => void;
 }
 
@@ -51,17 +68,31 @@ function readFileAsBase64(file: File): Promise<string> {
 }
 
 export const StudyStudio: React.FC<StudyStudioProps> = ({
+  uid,
+  userProfile,
   stream,
   source,
   activeTab,
+  chatThreads,
+  onRefreshThreads,
   onChangeTab,
   onUpdateSource,
   onResetSource,
+  onOpenProfile,
   onRecordHistory,
 }) => {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const chatScrollRef = useRef<HTMLDivElement | null>(null);
+  const quizStartRef = useRef<number>(Date.now());
 
-  // Topic selection & custom topic
+  // Universal Topic Finder (No notes needed)
+  const [topicQuery, setTopicQuery] = useState("");
+  const [discoveringTopic, setDiscoveringTopic] = useState(false);
+  const [discoverError, setDiscoverError] = useState<string | null>(null);
+  const [discoveredExplanation, setDiscoveredExplanation] = useState("");
+  const [discoveredCitations, setDiscoveredCitations] = useState<CitationLink[]>([]);
+
+  // Topic selection & Upload
   const [selectedTopics, setSelectedTopics] = useState<string[]>([]);
   const [customTopicInput, setCustomTopicInput] = useState("");
   const [showPasteBox, setShowPasteBox] = useState(false);
@@ -70,11 +101,15 @@ export const StudyStudio: React.FC<StudyStudioProps> = ({
   const [ingesting, setIngesting] = useState(false);
   const [ingestError, setIngestError] = useState<string | null>(null);
 
-  // Tutor Chat state
+  // ChatGPT-Style Tutor Chat state
+  const [activeChatId, setActiveChatId] = useState<string | null>(null);
   const [tutorMode, setTutorMode] = useState<TutorMode>("direct");
+  const [useWebSearch, setUseWebSearch] = useState<boolean>(true);
+  const [useSourceNotes, setUseSourceNotes] = useState<boolean>(true);
   const [chatInput, setChatInput] = useState("");
   const [messages, setMessages] = useState<TutorMessage[]>([]);
   const [chatLoading, setChatLoading] = useState(false);
+  const [loadingThread, setLoadingThread] = useState(false);
   const [chatError, setChatError] = useState<string | null>(null);
 
   // Study Guide state
@@ -107,6 +142,12 @@ export const StudyStudio: React.FC<StudyStudioProps> = ({
     month: "short",
   });
 
+  useEffect(() => {
+    if (chatScrollRef.current) {
+      chatScrollRef.current.scrollTop = chatScrollRef.current.scrollHeight;
+    }
+  }, [messages, chatLoading]);
+
   const toggleTopic = (topic: string) => {
     setSelectedTopics((prev) =>
       prev.includes(topic) ? prev.filter((t) => t !== topic) : [...prev, topic]
@@ -127,6 +168,55 @@ export const StudyStudio: React.FC<StudyStudioProps> = ({
       setSelectedTopics((prev) => [...prev, cleaned]);
     }
     setCustomTopicInput("");
+  };
+
+  // --- Find & Explain ANY Topic (No Notes Required) ---
+  const handleDiscoverTopic = async (rawQuery?: string) => {
+    const q = (rawQuery ?? topicQuery).trim();
+    if (!q || discoveringTopic) return;
+    setDiscoveringTopic(true);
+    setDiscoverError(null);
+
+    try {
+      const res = await fetch("/api/topics/explore", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          query: q,
+          streamName: stream.name,
+          userProfile,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "Topic discovery failed.");
+
+      const nextSource: StudySource = {
+        id: `topic-${Date.now()}`,
+        title: data.title || q,
+        streamId: stream.id,
+        summary: data.summary || `AI-researched study pack on ${q}`,
+        extractedText: data.extractedText || data.explanation || "",
+        topics: Array.isArray(data.topics) && data.topics.length > 0 ? data.topics : [q],
+        isCustomUpload: false,
+        isDiscoveredTopic: true,
+        citations: Array.isArray(data.citations) ? data.citations : [],
+        uploadedAt: new Date().toISOString(),
+      };
+      onUpdateSource(nextSource);
+      setSelectedTopics([]);
+      setDiscoveredExplanation(data.explanation || "");
+      setDiscoveredCitations(Array.isArray(data.citations) ? data.citations : []);
+      onChangeTab("discover");
+      onRecordHistory(
+        `Explored: ${nextSource.title}`,
+        "topic",
+        `${todayLabel} · ${nextSource.topics.length} subtopics`
+      );
+    } catch (err) {
+      setDiscoverError(err instanceof Error ? err.message : "Could not explore topic.");
+    } finally {
+      setDiscoveringTopic(false);
+    }
   };
 
   const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -153,6 +243,7 @@ export const StudyStudio: React.FC<StudyStudioProps> = ({
           mimeType: file.type || "text/plain",
           textContent,
           streamName: stream.name,
+          userProfile,
         };
       } else {
         const base64Data = await readFileAsBase64(file);
@@ -163,6 +254,7 @@ export const StudyStudio: React.FC<StudyStudioProps> = ({
           mimeType,
           base64Data,
           streamName: stream.name,
+          userProfile,
         };
       }
 
@@ -172,9 +264,7 @@ export const StudyStudio: React.FC<StudyStudioProps> = ({
         body: JSON.stringify(payload),
       });
       const data = await res.json();
-      if (!res.ok) {
-        throw new Error(data.error || "Document ingestion failed.");
-      }
+      if (!res.ok) throw new Error(data.error || "Document ingestion failed.");
 
       const nextSource: StudySource = {
         id: `doc-${Date.now()}`,
@@ -184,6 +274,7 @@ export const StudyStudio: React.FC<StudyStudioProps> = ({
         extractedText: data.extractedText || "",
         topics: Array.isArray(data.topics) ? data.topics : [],
         isCustomUpload: true,
+        isDiscoveredTopic: false,
         uploadedAt: new Date().toISOString(),
       };
       onUpdateSource(nextSource);
@@ -214,6 +305,7 @@ export const StudyStudio: React.FC<StudyStudioProps> = ({
           mimeType: "text/plain",
           textContent: pasteText.trim(),
           streamName: stream.name,
+          userProfile,
         }),
       });
       const data = await res.json();
@@ -226,6 +318,7 @@ export const StudyStudio: React.FC<StudyStudioProps> = ({
         extractedText: data.extractedText || pasteText.trim(),
         topics: Array.isArray(data.topics) ? data.topics : [],
         isCustomUpload: true,
+        isDiscoveredTopic: false,
         uploadedAt: new Date().toISOString(),
       };
       onUpdateSource(nextSource);
@@ -245,13 +338,49 @@ export const StudyStudio: React.FC<StudyStudioProps> = ({
     }
   };
 
-  // --- Tutor Chat ---
+  // --- ChatGPT Thread Helpers ---
+  const handleSelectThread = async (thread: ChatThread) => {
+    setLoadingThread(true);
+    setChatError(null);
+    setActiveChatId(thread.id);
+    setUseWebSearch(thread.useWebSearch);
+    try {
+      const msgs = await listChatMessages(uid, thread.id);
+      setMessages(msgs);
+    } catch (err) {
+      setChatError(err instanceof Error ? err.message : "Could not load conversation.");
+    } finally {
+      setLoadingThread(false);
+    }
+  };
+
+  const handleNewChat = () => {
+    setActiveChatId(null);
+    setMessages([]);
+    setChatError(null);
+  };
+
+  const handleDeleteThread = async (threadId: string, e: React.MouseEvent) => {
+    e.stopPropagation();
+    try {
+      await deleteChatThread(uid, threadId);
+      if (activeChatId === threadId) {
+        setActiveChatId(null);
+        setMessages([]);
+      }
+      await onRefreshThreads();
+    } catch (err) {
+      setChatError(err instanceof Error ? err.message : "Could not delete thread.");
+    }
+  };
+
+  // --- ChatGPT-Style Tutor Chat ---
   const sendTutorQuestion = async (rawQuestion: string) => {
     const q = rawQuestion.trim();
     if (!q || chatLoading) return;
     setChatError(null);
 
-    const userMsg: TutorMessage = {
+    const optimisticUser: TutorMessage = {
       id: `u-${Date.now()}`,
       role: "user",
       content: q,
@@ -259,12 +388,31 @@ export const StudyStudio: React.FC<StudyStudioProps> = ({
       timestamp: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
     };
 
-    const nextHistory = [...messages, userMsg];
-    setMessages(nextHistory);
+    const prevMessages = messages;
+    setMessages([...prevMessages, optimisticUser]);
     setChatInput("");
     setChatLoading(true);
 
     try {
+      let threadId = activeChatId;
+      if (!threadId) {
+        const created = await createChatThread(
+          uid,
+          q.slice(0, 60),
+          stream.id,
+          selectedTopics.join(", "),
+          useWebSearch
+        );
+        threadId = created.id;
+        setActiveChatId(threadId);
+      }
+
+      const savedUserMsg = await addChatMessage(uid, threadId, {
+        role: "user",
+        content: q,
+        mode: tutorMode,
+      });
+
       const res = await fetch("/api/tutor/chat", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -272,32 +420,45 @@ export const StudyStudio: React.FC<StudyStudioProps> = ({
           question: q,
           mode: tutorMode,
           streamTitle: stream.name,
-          sourceText: source.extractedText,
+          sourceTitle: source.title,
+          sourceText: useSourceNotes ? source.extractedText : "",
+          hasUploadedNotes: useSourceNotes && source.isCustomUpload,
+          useWebSearch,
           selectedTopics,
-          history: messages.map((m) => ({ role: m.role, content: m.content })),
+          history: prevMessages.map((m) => ({ role: m.role, content: m.content })),
+          userProfile,
         }),
       });
       const data = await res.json();
-      if (!res.ok) throw new Error(data.error || "Mentor response failed.");
+      if (!res.ok) throw new Error(data.error || "MentoraX response failed.");
 
-      const assistantMsg: TutorMessage = {
-        id: `a-${Date.now()}`,
+      const replyText = data.reply || "";
+      const citations: CitationLink[] = Array.isArray(data.citations) ? data.citations : [];
+
+      const savedAssistantMsg = await addChatMessage(uid, threadId, {
         role: "assistant",
-        content: data.reply || "",
+        content: replyText,
         mode: tutorMode,
-        timestamp: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
-      };
-      setMessages([...nextHistory, assistantMsg]);
+        citations,
+      });
 
-      if (messages.length === 0) {
+      await updateChatThreadMeta(uid, threadId, {
+        messageCount: prevMessages.length + 2,
+        useWebSearch,
+      });
+
+      setMessages([...prevMessages, savedUserMsg, savedAssistantMsg]);
+      await onRefreshThreads();
+
+      if (prevMessages.length === 0) {
         onRecordHistory(
-          `${stream.shortName} ${tutorMode === "socratic" ? "Socratic" : "guided"} chat`,
+          q.slice(0, 56),
           "tutor",
-          `${todayLabel} · ${selectedTopics[0] || source.title}`
+          `${todayLabel} · ${useWebSearch ? "Web + AI" : tutorMode}`
         );
       }
     } catch (err) {
-      setChatError(err instanceof Error ? err.message : "Unable to reach study tutor.");
+      setChatError(err instanceof Error ? err.message : "Unable to reach MentoraX.");
     } finally {
       setChatLoading(false);
     }
@@ -316,6 +477,8 @@ export const StudyStudio: React.FC<StudyStudioProps> = ({
           sourceTitle: source.title,
           sourceText: source.extractedText,
           selectedTopics,
+          topicQuery: topicQuery.trim(),
+          userProfile,
         }),
       });
       const data = await res.json();
@@ -348,13 +511,16 @@ export const StudyStudio: React.FC<StudyStudioProps> = ({
           streamTitle: stream.name,
           sourceText: source.extractedText,
           selectedTopics,
+          topicQuery: topicQuery.trim() || source.title,
           difficulty: quizDifficulty,
           numQuestions: quizCount,
+          userProfile,
         }),
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || "Quiz generation failed.");
       setQuizQuestions(Array.isArray(data.questions) ? data.questions : []);
+      quizStartRef.current = Date.now();
     } catch (err) {
       setQuizError(err instanceof Error ? err.message : "Could not generate quiz.");
     } finally {
@@ -370,10 +536,16 @@ export const StudyStudio: React.FC<StudyStudioProps> = ({
     if (quizQuestions.length === 0) return;
     setQuizSubmitted(true);
     const pct = Math.round((correctCount / quizQuestions.length) * 100);
+    const elapsedMins = Math.max(
+      5,
+      Math.round((Date.now() - quizStartRef.current) / 60000)
+    );
     onRecordHistory(
-      `${stream.shortName} ${quizDifficulty} quiz (${pct}%)`,
+      `${source.title.slice(0, 32)} quiz (${pct}%)`,
       "quiz",
-      `${todayLabel} · ${correctCount}/${quizQuestions.length} correct`
+      `${todayLabel} · ${correctCount}/${quizQuestions.length} correct`,
+      pct,
+      elapsedMins
     );
   };
 
@@ -400,7 +572,8 @@ export const StudyStudio: React.FC<StudyStudioProps> = ({
         body: JSON.stringify({
           missedItems: missed,
           sourceText: source.extractedText,
-          streamTitle: stream.name,
+          streamTitle: source.title,
+          userProfile,
         }),
       });
       const data = await res.json();
@@ -425,7 +598,9 @@ export const StudyStudio: React.FC<StudyStudioProps> = ({
           streamTitle: stream.name,
           sourceText: source.extractedText,
           selectedTopics,
+          topicQuery: topicQuery.trim() || source.title,
           count: cardCount,
+          userProfile,
         }),
       });
       const data = await res.json();
@@ -438,7 +613,7 @@ export const StudyStudio: React.FC<StudyStudioProps> = ({
       onRecordHistory(
         `Flashcard deck (${cards.length} cards)`,
         "flashcards",
-        `${todayLabel} · ${stream.shortName}`
+        `${todayLabel} · ${source.title.slice(0, 24)}`
       );
     } catch (err) {
       setCardsError(err instanceof Error ? err.message : "Could not generate flashcards.");
@@ -455,7 +630,7 @@ export const StudyStudio: React.FC<StudyStudioProps> = ({
     );
     const csv = ["Front,Back,Tags", ...rows].join("\n");
     const slug = stream.shortName.toLowerCase().replace(/\s+/g, "-");
-    downloadFile(`atelier-flashcards-${slug}.csv`, csv, "text/csv;charset=utf-8");
+    downloadFile(`mentorax-flashcards-${slug}.csv`, csv, "text/csv;charset=utf-8");
   };
 
   const currentCard = flashcards[cardIndex] || null;
@@ -466,20 +641,79 @@ export const StudyStudio: React.FC<StudyStudioProps> = ({
       id="study-studio"
       className="rounded-xl bg-light-surface-container-lowest dark:bg-dark-surface-container-low border border-light-outline-variant dark:border-dark-outline-variant p-5 sm:p-7 flex flex-col gap-6"
     >
-      {/* Document Source & Ingestion Header */}
+      {/* Universal Topic Discovery Bar (Works Without Proper Notes) */}
+      <div className="rounded-xl bg-soft-beige/40 dark:bg-dark-surface-container-high border border-deep-mocha/20 p-4 sm:p-5 flex flex-col gap-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <span className="material-symbols-outlined text-lg text-deep-mocha dark:text-dark-primary" aria-hidden="true">
+              travel_explore
+            </span>
+            <h2 className="font-headline text-lg font-bold text-light-on-surface dark:text-dark-on-surface">
+              Find &amp; Explain Any Topic — No Notes Required
+            </h2>
+          </div>
+          <button
+            type="button"
+            onClick={onOpenProfile}
+            className="font-label text-xs font-semibold text-deep-mocha dark:text-dark-primary hover:underline cursor-pointer"
+          >
+            Tailored for {userProfile.learningLevel} · {userProfile.preferredStyle} →
+          </button>
+        </div>
+
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            handleDiscoverTopic();
+          }}
+          className="flex flex-col sm:flex-row gap-2.5"
+        >
+          <input
+            type="text"
+            value={topicQuery}
+            onChange={(e) => setTopicQuery(e.target.value)}
+            placeholder="Search any topic (e.g. CRISPR gene editing, Black-Scholes model, Transformer attention, Roman Republic)..."
+            className="flex-1 rounded-full bg-light-surface-container-lowest dark:bg-dark-surface-container border border-light-outline-variant dark:border-dark-outline-variant px-4 py-2.5 text-sm text-light-on-surface dark:text-dark-on-surface focus:outline-none focus:ring-2 focus:ring-deep-mocha"
+          />
+          <button
+            type="submit"
+            disabled={discoveringTopic || !topicQuery.trim()}
+            className="inline-flex items-center justify-center gap-2 rounded-full bg-light-primary-container text-light-on-primary-container px-5 py-2.5 font-label text-xs sm:text-sm font-semibold hover:bg-light-primary disabled:opacity-50 cursor-pointer whitespace-nowrap"
+          >
+            <span className="material-symbols-outlined text-base" aria-hidden="true">
+              {discoveringTopic ? "hourglass_top" : "search"}
+            </span>
+            <span>{discoveringTopic ? "Researching..." : "Find & Explain Topic"}</span>
+          </button>
+        </form>
+
+        {discoverError && (
+          <div className="rounded-lg bg-light-error-container text-light-on-error-container px-3.5 py-2 text-xs font-semibold">
+            {discoverError}
+          </div>
+        )}
+      </div>
+
+      {/* Active Study Source & Ingestion Header */}
       <div className="flex flex-col gap-4 pb-5 border-b border-light-outline-variant/70 dark:border-dark-outline-variant">
         <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-4">
           <div className="space-y-1">
             <div className="flex flex-wrap items-center gap-2 text-xs text-light-on-surface-variant dark:text-dark-on-surface-variant font-mono">
               <span>{stream.badge}</span>
               <span aria-hidden="true">·</span>
-              <span>{source.isCustomUpload ? "Uploaded Source" : "Stream Starter Pack"}</span>
+              <span>
+                {source.isCustomUpload
+                  ? "Uploaded Notes"
+                  : source.isDiscoveredTopic
+                    ? "Discovered Topic Pack"
+                    : "Stream Starter Pack"}
+              </span>
               <span aria-hidden="true">·</span>
               <span className="tabular-nums">{source.topics.length} topics</span>
             </div>
-            <h2 className="font-headline text-2xl font-bold text-light-on-surface dark:text-dark-on-surface">
+            <h3 className="font-headline text-2xl font-bold text-light-on-surface dark:text-dark-on-surface">
               {source.title}
-            </h2>
+            </h3>
             <p className="font-body text-sm text-light-on-surface-variant dark:text-dark-on-surface-variant max-w-2xl">
               {source.summary}
             </p>
@@ -497,7 +731,7 @@ export const StudyStudio: React.FC<StudyStudioProps> = ({
               type="button"
               onClick={() => fileInputRef.current?.click()}
               disabled={ingesting}
-              className="inline-flex items-center gap-1.5 rounded-full bg-light-primary-container text-light-on-primary-container px-4 py-2 font-label text-xs font-semibold transition-colors hover:bg-light-primary hover:text-light-on-primary disabled:opacity-50 cursor-pointer whitespace-nowrap"
+              className="inline-flex items-center gap-1.5 rounded-full bg-light-surface-container-low dark:bg-dark-surface-container border border-light-outline-variant dark:border-dark-outline-variant text-light-on-surface dark:text-dark-on-surface px-4 py-2 font-label text-xs font-semibold hover:bg-light-surface-container disabled:opacity-50 cursor-pointer whitespace-nowrap"
             >
               <span className="material-symbols-outlined text-base" aria-hidden="true">
                 upload_file
@@ -513,22 +747,22 @@ export const StudyStudio: React.FC<StudyStudioProps> = ({
               <span className="material-symbols-outlined text-base" aria-hidden="true">
                 edit_note
               </span>
-              <span>Paste Text</span>
+              <span>Paste Notes</span>
             </button>
 
-            {source.isCustomUpload && (
+            {(source.isCustomUpload || source.isDiscoveredTopic) && (
               <button
                 type="button"
                 onClick={() => {
                   onResetSource();
                   setSelectedTopics([]);
                 }}
-                className="inline-flex items-center gap-1 rounded-full bg-light-surface-container-low dark:bg-dark-surface-container border border-light-outline-variant dark:border-dark-outline-variant text-light-on-surface-variant px-3.5 py-2 font-label text-xs font-semibold hover:text-light-on-surface cursor-pointer whitespace-nowrap"
+                className="inline-flex items-center gap-1 rounded-full bg-light-surface-container-low dark:bg-dark-surface-container border border-light-outline-variant text-light-on-surface-variant px-3.5 py-2 font-label text-xs font-semibold hover:text-light-on-surface cursor-pointer whitespace-nowrap"
               >
                 <span className="material-symbols-outlined text-base" aria-hidden="true">
                   restart_alt
                 </span>
-                <span>Reset Pack</span>
+                <span>Reset</span>
               </button>
             )}
           </div>
@@ -540,7 +774,7 @@ export const StudyStudio: React.FC<StudyStudioProps> = ({
             className="rounded-lg bg-light-surface-container-low dark:bg-dark-surface-container border border-light-outline-variant dark:border-dark-outline-variant p-4 flex flex-col gap-3"
           >
             <div className="flex items-center justify-between">
-              <span className="font-title text-sm font-semibold text-light-on-surface dark:text-dark-on-surface">
+              <span className="font-title text-sm font-semibold">
                 Paste Lecture Notes or Article Text
               </span>
               <button
@@ -556,14 +790,14 @@ export const StudyStudio: React.FC<StudyStudioProps> = ({
               value={pasteTitle}
               onChange={(e) => setPasteTitle(e.target.value)}
               placeholder="Document title (optional)"
-              className="rounded-md bg-light-surface-container-lowest dark:bg-dark-surface-container-lowest border border-light-outline-variant dark:border-dark-outline-variant px-3 py-2 text-sm text-light-on-surface dark:text-dark-on-surface focus:outline-none focus:ring-2 focus:ring-deep-mocha"
+              className="rounded-md bg-light-surface-container-lowest dark:bg-dark-surface-container-lowest border border-light-outline-variant px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-deep-mocha"
             />
             <textarea
               rows={4}
               value={pasteText}
               onChange={(e) => setPasteText(e.target.value)}
               placeholder="Paste syllabus, chapter notes, equations, or essay passages here..."
-              className="rounded-md bg-light-surface-container-lowest dark:bg-dark-surface-container-lowest border border-light-outline-variant dark:border-dark-outline-variant px-3 py-2 text-sm text-light-on-surface dark:text-dark-on-surface focus:outline-none focus:ring-2 focus:ring-deep-mocha"
+              className="rounded-md bg-light-surface-container-lowest dark:bg-dark-surface-container-lowest border border-light-outline-variant px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-deep-mocha"
             />
             <div className="flex justify-end">
               <button
@@ -578,11 +812,8 @@ export const StudyStudio: React.FC<StudyStudioProps> = ({
         )}
 
         {ingestError && (
-          <div className="rounded-lg bg-light-error-container text-light-on-error-container px-4 py-2.5 text-xs font-semibold flex items-center gap-2">
-            <span className="material-symbols-outlined text-base shrink-0" aria-hidden="true">
-              error
-            </span>
-            <span>{ingestError}</span>
+          <div className="rounded-lg bg-light-error-container text-light-on-error-container px-4 py-2.5 text-xs font-semibold">
+            {ingestError}
           </div>
         )}
 
@@ -598,12 +829,12 @@ export const StudyStudio: React.FC<StudyStudioProps> = ({
                 value={customTopicInput}
                 onChange={(e) => setCustomTopicInput(e.target.value)}
                 placeholder="Add custom topic..."
-                className="rounded-full bg-light-surface-container-low dark:bg-dark-surface-container border border-light-outline-variant dark:border-dark-outline-variant px-3 py-1 text-xs text-light-on-surface dark:text-dark-on-surface focus:outline-none focus:ring-1 focus:ring-deep-mocha w-40"
+                className="rounded-full bg-light-surface-container-low dark:bg-dark-surface-container border border-light-outline-variant px-3 py-1 text-xs focus:outline-none focus:ring-1 focus:ring-deep-mocha w-40"
               />
               <button
                 type="submit"
                 disabled={!customTopicInput.trim()}
-                className="rounded-full bg-light-surface-container dark:bg-dark-surface-container-high border border-light-outline-variant dark:border-dark-outline-variant px-3 py-1 font-label text-xs font-semibold text-light-on-surface dark:text-dark-on-surface disabled:opacity-40 cursor-pointer"
+                className="rounded-full bg-light-surface-container dark:bg-dark-surface-container-high border border-light-outline-variant px-3 py-1 font-label text-xs font-semibold disabled:opacity-40 cursor-pointer"
               >
                 Add
               </button>
@@ -617,7 +848,7 @@ export const StudyStudio: React.FC<StudyStudioProps> = ({
               className={`rounded-full px-3 py-1.5 font-label text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap ${
                 selectedTopics.length === 0
                   ? "bg-light-primary-container text-light-on-primary-container"
-                  : "bg-light-surface-container-low dark:bg-dark-surface-container border border-light-outline-variant dark:border-dark-outline-variant text-light-on-surface dark:text-dark-on-surface hover:bg-light-surface-container"
+                  : "bg-light-surface-container-low dark:bg-dark-surface-container border border-light-outline-variant hover:bg-light-surface-container"
               }`}
             >
               All Topics
@@ -632,7 +863,7 @@ export const StudyStudio: React.FC<StudyStudioProps> = ({
                   className={`rounded-full px-3 py-1.5 font-label text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap ${
                     active
                       ? "bg-light-primary-container text-light-on-primary-container"
-                      : "bg-light-surface-container-low dark:bg-dark-surface-container border border-light-outline-variant dark:border-dark-outline-variant text-light-on-surface dark:text-dark-on-surface hover:bg-light-surface-container"
+                      : "bg-light-surface-container-low dark:bg-dark-surface-container border border-light-outline-variant hover:bg-light-surface-container"
                   }`}
                 >
                   {topic}
@@ -651,7 +882,8 @@ export const StudyStudio: React.FC<StudyStudioProps> = ({
       >
         {(
           [
-            { id: "tutor", label: "Tutor Chat", icon: "chat_bubble" },
+            { id: "tutor", label: "MentoraX Chat", icon: "chat_bubble" },
+            { id: "discover", label: "Topic Explorer", icon: "travel_explore" },
             { id: "guide", label: "Study Guide", icon: "menu_book" },
             { id: "quiz", label: "Adaptive Quiz", icon: "quiz" },
             { id: "flashcards", label: "Flashcards", icon: "style" },
@@ -665,10 +897,10 @@ export const StudyStudio: React.FC<StudyStudioProps> = ({
               role="tab"
               aria-selected={active}
               onClick={() => onChangeTab(tab.id)}
-              className={`flex-1 min-w-[120px] inline-flex items-center justify-center gap-2 rounded-lg px-4 py-2.5 font-label text-xs sm:text-sm font-semibold transition-colors cursor-pointer whitespace-nowrap ${
+              className={`flex-1 min-w-[110px] inline-flex items-center justify-center gap-2 rounded-lg px-3.5 py-2.5 font-label text-xs sm:text-sm font-semibold transition-colors cursor-pointer whitespace-nowrap ${
                 active
                   ? "bg-light-primary-container text-light-on-primary-container shadow-sm"
-                  : "text-light-on-surface-variant dark:text-dark-on-surface-variant hover:text-light-on-surface dark:hover:text-dark-on-surface hover:bg-light-surface-container dark:hover:bg-dark-surface-container-high"
+                  : "text-light-on-surface-variant dark:text-dark-on-surface-variant hover:text-light-on-surface hover:bg-light-surface-container dark:hover:bg-dark-surface-container-high"
               }`}
             >
               <span className="material-symbols-outlined text-base" aria-hidden="true">
@@ -680,154 +912,349 @@ export const StudyStudio: React.FC<StudyStudioProps> = ({
         })}
       </div>
 
-      {/* TAB 1: TUTOR CHAT */}
+      {/* TAB 1: CHATGPT-STYLE MENTORAX CHAT */}
       {activeTab === "tutor" && (
-        <div className="flex flex-col gap-4">
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <div className="inline-flex items-center gap-1 p-1 rounded-lg bg-light-surface-container-low dark:bg-dark-surface-container border border-light-outline-variant dark:border-dark-outline-variant">
-              <button
-                type="button"
-                onClick={() => setTutorMode("direct")}
-                className={`px-3 py-1.5 rounded-md font-label text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap ${
-                  tutorMode === "direct"
-                    ? "bg-light-surface-container-lowest dark:bg-dark-surface-container-high text-light-on-surface dark:text-dark-on-surface shadow-xs"
-                    : "text-light-on-surface-variant dark:text-dark-on-surface-variant"
-                }`}
-              >
-                Direct Clarity
-              </button>
-              <button
-                type="button"
-                onClick={() => setTutorMode("socratic")}
-                className={`px-3 py-1.5 rounded-md font-label text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap ${
-                  tutorMode === "socratic"
-                    ? "bg-light-surface-container-lowest dark:bg-dark-surface-container-high text-light-on-surface dark:text-dark-on-surface shadow-xs"
-                    : "text-light-on-surface-variant dark:text-dark-on-surface-variant"
-                }`}
-              >
-                Socratic Coaching
-              </button>
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
+          {/* Saved Conversation Threads Sidebar */}
+          <aside className="lg:col-span-3 rounded-xl bg-light-surface-container-low dark:bg-dark-surface-container border border-light-outline-variant dark:border-dark-outline-variant p-3.5 flex flex-col gap-3">
+            <button
+              type="button"
+              onClick={handleNewChat}
+              className="w-full inline-flex items-center justify-center gap-2 rounded-full bg-light-primary-container text-light-on-primary-container px-4 py-2 font-label text-xs font-semibold hover:bg-light-primary cursor-pointer"
+            >
+              <span className="material-symbols-outlined text-base" aria-hidden="true">
+                add
+              </span>
+              <span>New Chat</span>
+            </button>
+
+            <div className="font-mono text-[11px] text-light-on-surface-variant dark:text-dark-on-surface-variant px-1">
+              SAVED CONVERSATIONS
             </div>
 
-            {messages.length > 0 && (
-              <button
-                type="button"
-                onClick={() => {
-                  setMessages([]);
-                  setChatError(null);
-                }}
-                className="font-label text-xs font-semibold text-light-on-surface-variant hover:text-light-on-surface cursor-pointer"
-              >
-                Clear conversation
-              </button>
-            )}
-          </div>
-
-          <div className="min-h-[280px] max-h-[460px] overflow-y-auto rounded-lg bg-light-surface-container-low/70 dark:bg-dark-surface-container/60 border border-light-outline-variant dark:border-dark-outline-variant p-4 flex flex-col gap-4">
-            {messages.length === 0 ? (
-              <div className="my-auto flex flex-col items-center text-center gap-3 py-6">
-                <span className="material-symbols-outlined text-3xl text-deep-mocha dark:text-dark-primary" aria-hidden="true">
-                  psychology
-                </span>
-                <p className="font-title text-base font-semibold text-light-on-surface dark:text-dark-on-surface">
-                  Ask anything about {source.title}
+            <div className="flex flex-col gap-1.5 max-h-[380px] overflow-y-auto">
+              {chatThreads.length === 0 ? (
+                <p className="text-xs text-light-on-surface-variant px-1 py-2">
+                  Start any conversation — MentoraX saves threads to your account automatically.
                 </p>
-                <p className="font-body text-xs text-light-on-surface-variant dark:text-dark-on-surface-variant max-w-md">
-                  {tutorMode === "socratic"
-                    ? "Socratic Coaching will guide you with sharp questions and hints rather than spoiling the full solution."
-                    : "Direct Clarity gives step-by-step grounded explanations and worked equations."}
-                </p>
-                <div className="flex flex-wrap justify-center gap-2 pt-2">
-                  {[
-                    `Explain ${source.topics[0] || stream.shortName} simply`,
-                    `Give me a practice problem on ${source.topics[1] || source.topics[0] || stream.shortName}`,
-                    "What are the 3 most common exam mistakes here?",
-                  ].map((suggestion) => (
-                    <button
-                      key={suggestion}
-                      type="button"
-                      onClick={() => sendTutorQuestion(suggestion)}
-                      className="rounded-full bg-light-surface-container-lowest dark:bg-dark-surface-container border border-light-outline-variant dark:border-dark-outline-variant px-3.5 py-1.5 font-label text-xs text-light-on-surface dark:text-dark-on-surface hover:bg-light-surface-container cursor-pointer"
+              ) : (
+                chatThreads.map((th) => {
+                  const selected = th.id === activeChatId;
+                  return (
+                    <div
+                      key={th.id}
+                      onClick={() => handleSelectThread(th)}
+                      role="button"
+                      tabIndex={0}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" || e.key === " ") handleSelectThread(th);
+                      }}
+                      className={`group rounded-lg px-3 py-2 flex items-center justify-between gap-2 cursor-pointer transition-colors ${
+                        selected
+                          ? "bg-light-secondary-container text-light-on-secondary-container font-semibold"
+                          : "hover:bg-light-surface-container dark:hover:bg-dark-surface-container-high"
+                      }`}
                     >
-                      {suggestion}
-                    </button>
-                  ))}
-                </div>
-              </div>
-            ) : (
-              messages.map((m) => (
-                <div
-                  key={m.id}
-                  className={`flex flex-col gap-1 max-w-[88%] ${
-                    m.role === "user" ? "self-end items-end" : "self-start items-start"
-                  }`}
-                >
-                  <span className="font-mono text-[11px] text-light-on-surface-variant dark:text-dark-on-surface-variant">
-                    {m.role === "user" ? "You" : `Atelier Mentor (${m.mode === "socratic" ? "Socratic" : "Direct"})`} · {m.timestamp}
-                  </span>
-                  <div
-                    className={`rounded-xl px-4 py-3 border ${
-                      m.role === "user"
-                        ? "bg-light-primary-container text-light-on-primary-container border-light-primary-container"
-                        : "bg-light-surface-container-lowest dark:bg-dark-surface-container border-light-outline-variant dark:border-dark-outline-variant text-light-on-surface dark:text-dark-on-surface"
+                      <div className="min-w-0">
+                        <div className="text-xs truncate">{th.title}</div>
+                        <div className="font-mono text-[10px] opacity-70">
+                          {th.updatedAtLabel} · {th.messageCount} msgs
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={(e) => handleDeleteThread(th.id, e)}
+                        aria-label="Delete thread"
+                        className="opacity-60 hover:opacity-100 hover:text-light-error cursor-pointer shrink-0"
+                      >
+                        <span className="material-symbols-outlined text-sm">delete</span>
+                      </button>
+                    </div>
+                  );
+                })
+              )}
+            </div>
+          </aside>
+
+          {/* Main Chat Thread Window */}
+          <div className="lg:col-span-9 flex flex-col gap-4">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="inline-flex items-center gap-1 p-1 rounded-lg bg-light-surface-container-low dark:bg-dark-surface-container border border-light-outline-variant">
+                {(
+                  [
+                    { id: "direct", label: "Direct Clarity" },
+                    { id: "socratic", label: "Socratic Coaching" },
+                    { id: "deep", label: "Deep Dive" },
+                  ] as const
+                ).map((m) => (
+                  <button
+                    key={m.id}
+                    type="button"
+                    onClick={() => setTutorMode(m.id)}
+                    className={`px-3 py-1.5 rounded-md font-label text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap ${
+                      tutorMode === m.id
+                        ? "bg-light-surface-container-lowest dark:bg-dark-surface-container-high text-light-on-surface dark:text-dark-on-surface shadow-xs"
+                        : "text-light-on-surface-variant dark:text-dark-on-surface-variant"
                     }`}
                   >
-                    {m.role === "user" ? (
-                      <p className="font-body text-sm leading-relaxed">{m.content}</p>
-                    ) : (
-                      <MarkdownView content={m.content} />
-                    )}
+                    {m.label}
+                  </button>
+                ))}
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setUseWebSearch((w) => !w)}
+                  className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 font-label text-xs font-semibold border cursor-pointer ${
+                    useWebSearch
+                      ? "bg-light-primary-container text-light-on-primary-container border-light-primary-container"
+                      : "bg-light-surface-container-low dark:bg-dark-surface-container border-light-outline-variant"
+                  }`}
+                >
+                  <span className="material-symbols-outlined text-sm" aria-hidden="true">
+                    public
+                  </span>
+                  <span>Web Grounding: {useWebSearch ? "On" : "Off"}</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setUseSourceNotes((n) => !n)}
+                  className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 font-label text-xs font-semibold border cursor-pointer ${
+                    useSourceNotes
+                      ? "bg-light-secondary-container text-light-on-secondary-container border-deep-mocha/30"
+                      : "bg-light-surface-container-low dark:bg-dark-surface-container border-light-outline-variant"
+                  }`}
+                >
+                  <span className="material-symbols-outlined text-sm" aria-hidden="true">
+                    description
+                  </span>
+                  <span>Active Pack: {useSourceNotes ? "On" : "Off"}</span>
+                </button>
+              </div>
+            </div>
+
+            <div
+              ref={chatScrollRef}
+              className="min-h-[340px] max-h-[500px] overflow-y-auto rounded-xl bg-light-surface-container-low/70 dark:bg-dark-surface-container/60 border border-light-outline-variant dark:border-dark-outline-variant p-4 flex flex-col gap-4"
+            >
+              {loadingThread ? (
+                <div className="my-auto text-center text-xs text-light-on-surface-variant">
+                  Loading conversation...
+                </div>
+              ) : messages.length === 0 ? (
+                <div className="my-auto flex flex-col items-center text-center gap-3 py-6">
+                  <span className="material-symbols-outlined text-3xl text-deep-mocha dark:text-dark-primary" aria-hidden="true">
+                    psychology
+                  </span>
+                  <p className="font-title text-base font-semibold">
+                    Hi {userProfile.displayName.split(" ")[0]}, ask MentoraX anything
+                  </p>
+                  <p className="font-body text-xs text-light-on-surface-variant dark:text-dark-on-surface-variant max-w-lg">
+                    Works just like ChatGPT with live web grounding and your{" "}
+                    <strong>{userProfile.learningLevel}</strong> ·{" "}
+                    <strong>{userProfile.preferredStyle}</strong> profile—even if you haven&apos;t uploaded any notes.
+                  </p>
+                  <div className="flex flex-wrap justify-center gap-2 pt-2">
+                    {[
+                      `Explain ${source.topics[0] || "Quantum Entanglement"} from first principles`,
+                      "What is CRISPR-Cas9 and how does gene editing work?",
+                      `Give me a personalized practice challenge on ${userProfile.interests?.[0] || stream.shortName}`,
+                    ].map((suggestion) => (
+                      <button
+                        key={suggestion}
+                        type="button"
+                        onClick={() => sendTutorQuestion(suggestion)}
+                        className="rounded-full bg-light-surface-container-lowest dark:bg-dark-surface-container border border-light-outline-variant px-3.5 py-1.5 font-label text-xs hover:bg-light-surface-container cursor-pointer"
+                      >
+                        {suggestion}
+                      </button>
+                    ))}
                   </div>
                 </div>
-              ))
-            )}
-            {chatLoading && (
-              <div className="self-start rounded-xl px-4 py-3 bg-light-surface-container-lowest dark:bg-dark-surface-container border border-light-outline-variant text-xs font-label text-light-on-surface-variant">
-                Atelier Mentor is thinking...
+              ) : (
+                messages.map((m) => (
+                  <div
+                    key={m.id}
+                    className={`flex flex-col gap-1 max-w-[90%] ${
+                      m.role === "user" ? "self-end items-end" : "self-start items-start"
+                    }`}
+                  >
+                    <span className="font-mono text-[11px] text-light-on-surface-variant dark:text-dark-on-surface-variant">
+                      {m.role === "user"
+                        ? userProfile.displayName.split(" ")[0]
+                        : `MentoraX (${m.mode})`} · {m.timestamp}
+                    </span>
+                    <div
+                      className={`rounded-xl px-4 py-3 border ${
+                        m.role === "user"
+                          ? "bg-light-primary-container text-light-on-primary-container border-light-primary-container"
+                          : "bg-light-surface-container-lowest dark:bg-dark-surface-container border-light-outline-variant dark:border-dark-outline-variant"
+                      }`}
+                    >
+                      {m.role === "user" ? (
+                        <p className="font-body text-sm leading-relaxed">{m.content}</p>
+                      ) : (
+                        <>
+                          <MarkdownView content={m.content} />
+                          {m.citations && m.citations.length > 0 && (
+                            <div className="mt-3 pt-2.5 border-t border-light-outline-variant/60 flex flex-wrap gap-1.5">
+                              <span className="font-mono text-[10px] text-light-on-surface-variant mr-1 self-center">
+                                SOURCES:
+                              </span>
+                              {m.citations.map((cit, ci) => (
+                                <a
+                                  key={ci}
+                                  href={cit.url}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className="inline-flex items-center gap-1 rounded-full bg-light-surface-container-low dark:bg-dark-surface-container-high border border-light-outline-variant px-2.5 py-0.5 text-[11px] font-label text-deep-mocha dark:text-dark-primary hover:underline"
+                                >
+                                  <span>{cit.title}</span>
+                                  <span className="material-symbols-outlined text-[12px]" aria-hidden="true">
+                                    open_in_new
+                                  </span>
+                                </a>
+                              ))}
+                            </div>
+                          )}
+                        </>
+                      )}
+                    </div>
+                  </div>
+                ))
+              )}
+              {chatLoading && (
+                <div className="self-start rounded-xl px-4 py-3 bg-light-surface-container-lowest dark:bg-dark-surface-container border border-light-outline-variant text-xs font-label text-light-on-surface-variant">
+                  MentoraX is researching &amp; personalizing your answer...
+                </div>
+              )}
+            </div>
+
+            {chatError && (
+              <div className="rounded-lg bg-light-error-container text-light-on-error-container px-4 py-2.5 text-xs font-semibold">
+                {chatError}
               </div>
             )}
-          </div>
 
-          {chatError && (
-            <div className="rounded-lg bg-light-error-container text-light-on-error-container px-4 py-2.5 text-xs font-semibold">
-              {chatError}
-            </div>
-          )}
-
-          <form
-            onSubmit={(e) => {
-              e.preventDefault();
-              sendTutorQuestion(chatInput);
-            }}
-            className="flex flex-col sm:flex-row gap-2.5"
-          >
-            <input
-              type="text"
-              value={chatInput}
-              onChange={(e) => setChatInput(e.target.value)}
-              placeholder={`Ask your mentor about ${selectedTopics[0] || stream.shortName}...`}
-              className="flex-1 rounded-full bg-light-surface-container-low dark:bg-dark-surface-container border border-light-outline-variant dark:border-dark-outline-variant px-4 py-2.5 text-sm text-light-on-surface dark:text-dark-on-surface placeholder:text-light-on-surface-variant/60 focus:outline-none focus:ring-2 focus:ring-deep-mocha"
-            />
-            <button
-              type="submit"
-              disabled={chatLoading || !chatInput.trim()}
-              className="inline-flex items-center justify-center gap-2 rounded-full bg-light-primary-container text-light-on-primary-container px-6 py-2.5 font-label text-sm font-semibold hover:bg-light-primary disabled:opacity-50 cursor-pointer whitespace-nowrap"
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                sendTutorQuestion(chatInput);
+              }}
+              className="flex flex-col sm:flex-row gap-2.5"
             >
-              <span>Ask Mentor</span>
-              <span className="material-symbols-outlined text-base" aria-hidden="true">
-                send
-              </span>
-            </button>
-          </form>
+              <input
+                type="text"
+                value={chatInput}
+                onChange={(e) => setChatInput(e.target.value)}
+                placeholder="Ask MentoraX anything — concepts, homework help, research, coding, exam prep..."
+                className="flex-1 rounded-full bg-light-surface-container-low dark:bg-dark-surface-container border border-light-outline-variant px-4 py-2.5 text-sm focus:outline-none focus:ring-2 focus:ring-deep-mocha"
+              />
+              <button
+                type="submit"
+                disabled={chatLoading || !chatInput.trim()}
+                className="inline-flex items-center justify-center gap-2 rounded-full bg-light-primary-container text-light-on-primary-container px-6 py-2.5 font-label text-sm font-semibold hover:bg-light-primary disabled:opacity-50 cursor-pointer whitespace-nowrap"
+              >
+                <span>Send</span>
+                <span className="material-symbols-outlined text-base" aria-hidden="true">
+                  send
+                </span>
+              </button>
+            </form>
+          </div>
         </div>
       )}
 
-      {/* TAB 2: STUDY GUIDE */}
+      {/* TAB 2: TOPIC EXPLORER */}
+      {activeTab === "discover" && (
+        <div className="flex flex-col gap-5">
+          {discoveredExplanation ? (
+            <>
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <p className="font-mono text-xs text-light-on-surface-variant">
+                  AI-RESEARCHED BRIEFING · TAILORED TO {userProfile.learningLevel.toUpperCase()}
+                </p>
+                <div className="flex flex-wrap gap-2">
+                  <button
+                    type="button"
+                    onClick={() => onChangeTab("guide")}
+                    className="rounded-full bg-light-surface-container-low border border-light-outline-variant px-3.5 py-1.5 font-label text-xs font-semibold hover:bg-light-surface-container cursor-pointer"
+                  >
+                    Open Study Guide
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onChangeTab("quiz")}
+                    className="rounded-full bg-light-primary-container text-light-on-primary-container px-3.5 py-1.5 font-label text-xs font-semibold hover:bg-light-primary cursor-pointer"
+                  >
+                    Quiz Me on This Topic
+                  </button>
+                </div>
+              </div>
+
+              <article className="rounded-xl bg-light-surface-container-low/70 dark:bg-dark-surface-container border border-light-outline-variant p-5 sm:p-6">
+                <MarkdownView content={discoveredExplanation} />
+                {discoveredCitations.length > 0 && (
+                  <div className="mt-5 pt-3 border-t border-light-outline-variant flex flex-wrap gap-2">
+                    <span className="font-mono text-xs text-light-on-surface-variant self-center">
+                      WEB SOURCES:
+                    </span>
+                    {discoveredCitations.map((cit, i) => (
+                      <a
+                        key={i}
+                        href={cit.url}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center gap-1 rounded-full bg-light-surface-container-lowest dark:bg-dark-surface-container-high border border-light-outline-variant px-3 py-1 text-xs font-label text-deep-mocha dark:text-dark-primary hover:underline"
+                      >
+                        <span>{cit.title}</span>
+                        <span className="material-symbols-outlined text-xs" aria-hidden="true">
+                          open_in_new
+                        </span>
+                      </a>
+                    ))}
+                  </div>
+                )}
+              </article>
+            </>
+          ) : (
+            <div className="rounded-lg border border-dashed border-light-outline-variant p-8 text-center space-y-3">
+              <p className="text-sm text-light-on-surface-variant">
+                Use the <strong>Find &amp; Explain Any Topic</strong> search bar above to discover and master any subject—even without uploading notes.
+              </p>
+              <div className="flex flex-wrap justify-center gap-2">
+                {[
+                  "Quantum Computing Qubits",
+                  "CRISPR-Cas9 Gene Editing",
+                  "Keynesian vs Austrian Economics",
+                  "How Transformer Models Work",
+                ].map((sample) => (
+                  <button
+                    key={sample}
+                    type="button"
+                    onClick={() => {
+                      setTopicQuery(sample);
+                      handleDiscoverTopic(sample);
+                    }}
+                    className="rounded-full bg-light-surface-container-low border border-light-outline-variant px-3.5 py-1.5 font-label text-xs font-semibold hover:bg-light-surface-container cursor-pointer"
+                  >
+                    {sample}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* TAB 3: STUDY GUIDE */}
       {activeTab === "guide" && (
         <div className="flex flex-col gap-4">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <p className="font-body text-sm text-light-on-surface-variant dark:text-dark-on-surface-variant">
-              Synthesize structured principles, worked equations, misconceptions, and self-checks from your active topics.
+              Synthesize a personalized study guide for {source.title}, adapted for {userProfile.learningLevel} ({userProfile.explanationDepth}).
             </p>
             <div className="flex flex-wrap items-center gap-2">
               <button
@@ -852,7 +1279,7 @@ export const StudyStudio: React.FC<StudyStudioProps> = ({
                       "text/markdown;charset=utf-8"
                     )
                   }
-                  className="inline-flex items-center gap-1.5 rounded-full bg-light-surface-container-low dark:bg-dark-surface-container border border-light-outline-variant dark:border-dark-outline-variant text-light-on-surface dark:text-dark-on-surface px-4 py-2.5 font-label text-xs font-semibold hover:bg-light-surface-container cursor-pointer whitespace-nowrap"
+                  className="inline-flex items-center gap-1.5 rounded-full bg-light-surface-container-low border border-light-outline-variant px-4 py-2.5 font-label text-xs font-semibold hover:bg-light-surface-container cursor-pointer whitespace-nowrap"
                 >
                   <span className="material-symbols-outlined text-base" aria-hidden="true">
                     download
@@ -870,23 +1297,23 @@ export const StudyStudio: React.FC<StudyStudioProps> = ({
           )}
 
           {guideMarkdown ? (
-            <article className="rounded-lg bg-light-surface-container-low/70 dark:bg-dark-surface-container border border-light-outline-variant dark:border-dark-outline-variant p-5 sm:p-6">
+            <article className="rounded-lg bg-light-surface-container-low/70 dark:bg-dark-surface-container border border-light-outline-variant p-5 sm:p-6">
               <MarkdownView content={guideMarkdown} />
             </article>
           ) : (
-            <div className="rounded-lg border border-dashed border-light-outline-variant dark:border-dark-outline-variant p-8 text-center text-sm text-light-on-surface-variant dark:text-dark-on-surface-variant">
-              Click <strong>Generate Study Guide</strong> to compose a formatted, downloadable study sheet.
+            <div className="rounded-lg border border-dashed border-light-outline-variant p-8 text-center text-sm text-light-on-surface-variant">
+              Click <strong>Generate Study Guide</strong> to compose a personalized, downloadable study sheet.
             </div>
           )}
         </div>
       )}
 
-      {/* TAB 3: ADAPTIVE QUIZ */}
+      {/* TAB 4: ADAPTIVE QUIZ */}
       {activeTab === "quiz" && (
         <div className="flex flex-col gap-5">
-          <div className="flex flex-wrap items-center justify-between gap-4 rounded-lg bg-light-surface-container-low dark:bg-dark-surface-container border border-light-outline-variant dark:border-dark-outline-variant p-4">
+          <div className="flex flex-wrap items-center justify-between gap-4 rounded-lg bg-light-surface-container-low dark:bg-dark-surface-container border border-light-outline-variant p-4">
             <div className="flex flex-wrap items-center gap-4">
-              <label className="flex items-center gap-2 font-label text-xs font-semibold text-light-on-surface dark:text-dark-on-surface">
+              <label className="flex items-center gap-2 font-label text-xs font-semibold">
                 <span>Questions: {quizCount}</span>
                 <input
                   type="range"
@@ -907,7 +1334,7 @@ export const StudyStudio: React.FC<StudyStudioProps> = ({
                     className={`rounded-full px-3 py-1 font-label text-xs font-semibold transition-colors cursor-pointer ${
                       quizDifficulty === level
                         ? "bg-light-primary-container text-light-on-primary-container"
-                        : "bg-light-surface-container-lowest dark:bg-dark-surface-container-high border border-light-outline-variant dark:border-dark-outline-variant text-light-on-surface dark:text-dark-on-surface"
+                        : "bg-light-surface-container-lowest dark:bg-dark-surface-container-high border border-light-outline-variant"
                     }`}
                   >
                     {level}
@@ -938,16 +1365,16 @@ export const StudyStudio: React.FC<StudyStudioProps> = ({
           {quizQuestions.length > 0 ? (
             <div className="flex flex-col gap-4">
               {quizSubmitted && (
-                <div className="rounded-lg bg-soft-beige/45 dark:bg-dark-surface-container-high border border-light-outline-variant dark:border-dark-outline-variant p-4 flex flex-wrap items-center justify-between gap-3">
+                <div className="rounded-lg bg-soft-beige/45 dark:bg-dark-surface-container-high border border-light-outline-variant p-4 flex flex-wrap items-center justify-between gap-3">
                   <div>
-                    <p className="font-title text-base font-bold text-light-on-surface dark:text-dark-on-surface tabular-nums">
+                    <p className="font-title text-base font-bold tabular-nums">
                       Score: {correctCount} / {quizQuestions.length} (
                       {Math.round((correctCount / quizQuestions.length) * 100)}%)
                     </p>
                     <p className="font-body text-xs text-light-on-surface-variant dark:text-dark-on-surface-variant">
                       {correctCount === quizQuestions.length
-                        ? "Complete mastery across every question!"
-                        : "Review missed questions below or ask your mentor for targeted remediation."}
+                        ? "Complete mastery across every question! Saved to your Profile Dashboard."
+                        : "Review missed items below or get personalized remediation from MentoraX."}
                     </p>
                   </div>
 
@@ -975,9 +1402,9 @@ export const StudyStudio: React.FC<StudyStudioProps> = ({
                 return (
                   <article
                     key={q.id}
-                    className="rounded-lg bg-light-surface-container-low/70 dark:bg-dark-surface-container border border-light-outline-variant dark:border-dark-outline-variant p-4 sm:p-5 flex flex-col gap-3"
+                    className="rounded-lg bg-light-surface-container-low/70 dark:bg-dark-surface-container border border-light-outline-variant p-4 sm:p-5 flex flex-col gap-3"
                   >
-                    <div className="flex items-center justify-between gap-2 text-xs font-mono text-light-on-surface-variant dark:text-dark-on-surface-variant">
+                    <div className="flex items-center justify-between gap-2 text-xs font-mono text-light-on-surface-variant">
                       <span>
                         Question {idx + 1} · {q.topic}
                       </span>
@@ -997,9 +1424,7 @@ export const StudyStudio: React.FC<StudyStudioProps> = ({
                       )}
                     </div>
 
-                    <h3 className="font-title text-base font-semibold text-light-on-surface dark:text-dark-on-surface">
-                      {q.question}
-                    </h3>
+                    <h3 className="font-title text-base font-semibold">{q.question}</h3>
 
                     <div className="grid grid-cols-1 gap-2">
                       {q.options.map((opt, optIdx) => {
@@ -1022,7 +1447,7 @@ export const StudyStudio: React.FC<StudyStudioProps> = ({
                                   ? "bg-light-error-container border-light-error text-light-on-error-container"
                                   : selected
                                     ? "bg-light-primary-container border-light-primary-container text-light-on-primary-container"
-                                    : "bg-light-surface-container-lowest dark:bg-dark-surface-container-lowest border-light-outline-variant dark:border-dark-outline-variant text-light-on-surface dark:text-dark-on-surface hover:bg-light-surface-container"
+                                    : "bg-light-surface-container-lowest dark:bg-dark-surface-container-lowest border-light-outline-variant hover:bg-light-surface-container"
                             }`}
                           >
                             <span className="font-mono text-xs opacity-75">
@@ -1035,7 +1460,7 @@ export const StudyStudio: React.FC<StudyStudioProps> = ({
                     </div>
 
                     {quizSubmitted && (
-                      <p className="text-xs leading-relaxed text-light-on-surface-variant dark:text-dark-on-surface-variant pt-1 border-t border-light-outline-variant/50">
+                      <p className="text-xs leading-relaxed text-light-on-surface-variant pt-1 border-t border-light-outline-variant/50">
                         <strong className="text-light-on-surface dark:text-dark-on-surface">
                           Explanation:
                         </strong>{" "}
@@ -1060,27 +1485,27 @@ export const StudyStudio: React.FC<StudyStudioProps> = ({
               )}
 
               {remediation && (
-                <article className="rounded-lg bg-light-surface-container-lowest dark:bg-dark-surface-container border border-light-outline-variant dark:border-dark-outline-variant p-5">
-                  <h3 className="font-headline text-lg font-bold text-light-on-surface dark:text-dark-on-surface mb-2">
-                    Targeted Remediation Plan
+                <article className="rounded-lg bg-light-surface-container-lowest dark:bg-dark-surface-container border border-light-outline-variant p-5">
+                  <h3 className="font-headline text-lg font-bold mb-2">
+                    Personalized Remediation Plan
                   </h3>
                   <MarkdownView content={remediation} />
                 </article>
               )}
             </div>
           ) : (
-            <div className="rounded-lg border border-dashed border-light-outline-variant dark:border-dark-outline-variant p-8 text-center text-sm text-light-on-surface-variant dark:text-dark-on-surface-variant">
+            <div className="rounded-lg border border-dashed border-light-outline-variant p-8 text-center text-sm text-light-on-surface-variant">
               Pick a question count and difficulty, then click <strong>Generate Quiz</strong>.
             </div>
           )}
         </div>
       )}
 
-      {/* TAB 4: FLASHCARDS */}
+      {/* TAB 5: FLASHCARDS */}
       {activeTab === "flashcards" && (
         <div className="flex flex-col gap-5">
-          <div className="flex flex-wrap items-center justify-between gap-4 rounded-lg bg-light-surface-container-low dark:bg-dark-surface-container border border-light-outline-variant dark:border-dark-outline-variant p-4">
-            <label className="flex items-center gap-2 font-label text-xs font-semibold text-light-on-surface dark:text-dark-on-surface">
+          <div className="flex flex-wrap items-center justify-between gap-4 rounded-lg bg-light-surface-container-low dark:bg-dark-surface-container border border-light-outline-variant p-4">
+            <label className="flex items-center gap-2 font-label text-xs font-semibold">
               <span>Deck size: {cardCount} cards</span>
               <input
                 type="range"
@@ -1109,7 +1534,7 @@ export const StudyStudio: React.FC<StudyStudioProps> = ({
                 <button
                   type="button"
                   onClick={handleExportAnkiCsv}
-                  className="inline-flex items-center gap-1.5 rounded-full bg-light-surface-container-lowest dark:bg-dark-surface-container-high border border-light-outline-variant dark:border-dark-outline-variant text-light-on-surface dark:text-dark-on-surface px-4 py-2 font-label text-xs font-semibold hover:bg-light-surface-container cursor-pointer whitespace-nowrap"
+                  className="inline-flex items-center gap-1.5 rounded-full bg-light-surface-container-lowest dark:bg-dark-surface-container-high border border-light-outline-variant px-4 py-2 font-label text-xs font-semibold hover:bg-light-surface-container cursor-pointer whitespace-nowrap"
                 >
                   <span className="material-symbols-outlined text-base" aria-hidden="true">
                     download
@@ -1128,7 +1553,7 @@ export const StudyStudio: React.FC<StudyStudioProps> = ({
 
           {currentCard ? (
             <div className="flex flex-col items-center gap-4">
-              <div className="w-full flex items-center justify-between text-xs font-mono text-light-on-surface-variant dark:text-dark-on-surface-variant tabular-nums">
+              <div className="w-full flex items-center justify-between text-xs font-mono text-light-on-surface-variant tabular-nums">
                 <span>
                   Card {cardIndex + 1} / {flashcards.length} · {currentCard.topic}
                 </span>
@@ -1146,28 +1571,26 @@ export const StudyStudio: React.FC<StudyStudioProps> = ({
                     transform: cardFlipped ? "rotateY(180deg)" : "rotateY(0deg)",
                   }}
                 >
-                  {/* Front */}
-                  <div className="absolute inset-0 backface-hidden rounded-xl bg-light-surface-container dark:bg-dark-surface-container border border-light-outline-variant dark:border-dark-outline-variant p-6 flex flex-col justify-between">
+                  <div className="absolute inset-0 backface-hidden rounded-xl bg-light-surface-container dark:bg-dark-surface-container border border-light-outline-variant p-6 flex flex-col justify-between">
                     <span className="font-mono text-xs text-deep-mocha dark:text-dark-primary">
                       PROMPT · TAP TO FLIP
                     </span>
-                    <p className="font-headline text-xl font-bold text-light-on-surface dark:text-dark-on-surface leading-snug my-auto py-3">
+                    <p className="font-headline text-xl font-bold leading-snug my-auto py-3">
                       {currentCard.front}
                     </p>
-                    <span className="font-label text-xs text-light-on-surface-variant dark:text-dark-on-surface-variant">
+                    <span className="font-label text-xs text-light-on-surface-variant">
                       Topic: {currentCard.topic}
                     </span>
                   </div>
 
-                  {/* Back */}
                   <div className="absolute inset-0 backface-hidden rotate-y-180 rounded-xl bg-soft-beige/45 dark:bg-dark-surface-container-high border border-deep-mocha/30 p-6 flex flex-col justify-between">
                     <span className="font-mono text-xs text-deep-mocha dark:text-dark-primary">
                       ANSWER · TAP TO FLIP BACK
                     </span>
-                    <p className="font-body text-base text-light-on-surface dark:text-dark-on-surface leading-relaxed my-auto py-3">
+                    <p className="font-body text-base leading-relaxed my-auto py-3">
                       {currentCard.back}
                     </p>
-                    <span className="font-label text-xs text-light-on-surface-variant dark:text-dark-on-surface-variant">
+                    <span className="font-label text-xs text-light-on-surface-variant">
                       {currentCard.mastered ? "Marked as Mastered" : "Reviewing"}
                     </span>
                   </div>
@@ -1175,7 +1598,7 @@ export const StudyStudio: React.FC<StudyStudioProps> = ({
               </div>
 
               {showHint && currentCard.hint && (
-                <p className="text-xs font-body text-light-on-surface-variant dark:text-dark-on-surface-variant bg-light-surface-container-low dark:bg-dark-surface-container px-4 py-2 rounded-full border border-light-outline-variant">
+                <p className="text-xs font-body text-light-on-surface-variant bg-light-surface-container-low px-4 py-2 rounded-full border border-light-outline-variant">
                   Hint: {currentCard.hint}
                 </p>
               )}
@@ -1188,7 +1611,7 @@ export const StudyStudio: React.FC<StudyStudioProps> = ({
                     setCardFlipped(false);
                     setShowHint(false);
                   }}
-                  className="rounded-full bg-light-surface-container-low dark:bg-dark-surface-container border border-light-outline-variant px-4 py-2 font-label text-xs font-semibold hover:bg-light-surface-container cursor-pointer"
+                  className="rounded-full bg-light-surface-container-low border border-light-outline-variant px-4 py-2 font-label text-xs font-semibold hover:bg-light-surface-container cursor-pointer"
                 >
                   Previous
                 </button>
@@ -1196,7 +1619,7 @@ export const StudyStudio: React.FC<StudyStudioProps> = ({
                 <button
                   type="button"
                   onClick={() => setShowHint((h) => !h)}
-                  className="rounded-full bg-light-surface-container-low dark:bg-dark-surface-container border border-light-outline-variant px-4 py-2 font-label text-xs font-semibold hover:bg-light-surface-container cursor-pointer"
+                  className="rounded-full bg-light-surface-container-low border border-light-outline-variant px-4 py-2 font-label text-xs font-semibold hover:bg-light-surface-container cursor-pointer"
                 >
                   {showHint ? "Hide Hint" : "Show Hint"}
                 </button>
@@ -1226,14 +1649,14 @@ export const StudyStudio: React.FC<StudyStudioProps> = ({
                     setCardFlipped(false);
                     setShowHint(false);
                   }}
-                  className="rounded-full bg-light-surface-container-low dark:bg-dark-surface-container border border-light-outline-variant px-4 py-2 font-label text-xs font-semibold hover:bg-light-surface-container cursor-pointer"
+                  className="rounded-full bg-light-surface-container-low border border-light-outline-variant px-4 py-2 font-label text-xs font-semibold hover:bg-light-surface-container cursor-pointer"
                 >
                   Next
                 </button>
               </div>
             </div>
           ) : (
-            <div className="rounded-lg border border-dashed border-light-outline-variant dark:border-dark-outline-variant p-8 text-center text-sm text-light-on-surface-variant dark:text-dark-on-surface-variant">
+            <div className="rounded-lg border border-dashed border-light-outline-variant p-8 text-center text-sm text-light-on-surface-variant">
               Select a deck size and click <strong>Generate Flashcards</strong> to practice active recall.
             </div>
           )}

@@ -46,7 +46,7 @@ export const WelcomeView: React.FC<WelcomeViewProps> = ({
             </span>
           </span>
           <span className="font-headline text-xl font-bold text-light-on-surface dark:text-dark-on-surface whitespace-nowrap">
-            Atelier Mentor
+            MentoraX
           </span>
         </div>
         <button

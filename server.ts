@@ -10,6 +10,21 @@ const __dirname = path.dirname(__filename);
 
 const MODEL_ID = "gemini-helium";
 
+interface UserPersonalizationPayload {
+  displayName?: string;
+  learningLevel?: string;
+  preferredStyle?: string;
+  explanationDepth?: string;
+  primaryGoal?: string;
+  interests?: string[];
+  customInstructions?: string;
+}
+
+interface CitationLink {
+  url: string;
+  title: string;
+}
+
 function getAiClient(): GoogleGenAI {
   const apiKey = process.env.GEMINI_API_KEY?.trim();
   if (!apiKey || apiKey === "MY_GEMINI_API_KEY") {
@@ -24,7 +39,7 @@ function getAiClient(): GoogleGenAI {
   });
 }
 
-async function runWithRetry<T>(fn: () => Promise<T>, maxAttempts = 3): Promise<T> {
+async function runWithRetry<T>(fn: () => Promise<T>, maxAttempts = 2): Promise<T> {
   let lastError: unknown;
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     try {
@@ -32,11 +47,13 @@ async function runWithRetry<T>(fn: () => Promise<T>, maxAttempts = 3): Promise<T
     } catch (err: unknown) {
       lastError = err;
       const msg = err instanceof Error ? err.message : String(err);
+      const isQuotaExhausted =
+        msg.includes("exceeded your current quota") || msg.includes("RESOURCE_EXHAUSTED");
       const isTransient =
-        msg.includes("429") ||
-        msg.includes("503") ||
-        msg.includes("UNAVAILABLE") ||
-        msg.includes("ECONNRESET");
+        !isQuotaExhausted &&
+        (msg.includes("503") ||
+          msg.includes("UNAVAILABLE") ||
+          msg.includes("ECONNRESET"));
       if (!isTransient || attempt === maxAttempts) {
         throw err;
       }
@@ -47,11 +64,6 @@ async function runWithRetry<T>(fn: () => Promise<T>, maxAttempts = 3): Promise<T
 }
 
 function formatApiError(err: unknown): { status: number; message: string } {
-  if (err && typeof err === "object" && "status" in err && typeof (err as { status: unknown }).status === "number") {
-    const status = (err as { status: number }).status;
-    const message = err instanceof Error ? err.message : "Request failed";
-    return { status, message };
-  }
   const message = err instanceof Error ? err.message : "Unexpected Gemini API error";
   if (message.includes("API_KEY_INVALID") || message.includes("PERMISSION_DENIED")) {
     return {
@@ -59,13 +71,81 @@ function formatApiError(err: unknown): { status: number; message: string } {
       message: "Gemini API key was rejected or is missing. Verify GEMINI_API_KEY in Settings > Secrets.",
     };
   }
-  if (message.includes("RESOURCE_EXHAUSTED") || message.includes("429")) {
+  if (
+    message.includes("RESOURCE_EXHAUSTED") ||
+    message.includes("exceeded your current quota") ||
+    message.includes("429")
+  ) {
     return {
       status: 429,
       message: "Rate limit or quota reached on the Gemini API. Please retry shortly or check quota in Settings > Secrets.",
     };
   }
+  if (err && typeof err === "object" && "status" in err && typeof (err as { status: unknown }).status === "number") {
+    return { status: (err as { status: number }).status, message };
+  }
   return { status: 500, message };
+}
+
+function buildPersonalizationInstruction(profile?: UserPersonalizationPayload): string {
+  if (!profile) {
+    return "Adapt explanations clearly with helpful examples and structured formatting.";
+  }
+  const parts: string[] = ["LEARNER PERSONALIZATION PROFILE (tailor your tone, examples, pacing, and depth specifically to this learner):"];
+  if (profile.displayName) parts.push(`- Learner Name: ${profile.displayName}`);
+  if (profile.learningLevel) parts.push(`- Academic Level: ${profile.learningLevel}`);
+  if (profile.preferredStyle) parts.push(`- Preferred Teaching Style: ${profile.preferredStyle}`);
+  if (profile.explanationDepth) parts.push(`- Explanation Depth: ${profile.explanationDepth}`);
+  if (profile.primaryGoal) parts.push(`- Primary Study Goal: ${profile.primaryGoal}`);
+  if (Array.isArray(profile.interests) && profile.interests.length > 0) {
+    parts.push(`- Learner Interests (use for relatable analogies when natural): ${profile.interests.join(", ")}`);
+  }
+  if (profile.customInstructions) {
+    parts.push(`- Custom Learner Instructions: ${profile.customInstructions}`);
+  }
+  return parts.join("\n");
+}
+
+function extractUrlCitations(interaction: { steps?: unknown[] }): CitationLink[] {
+  const seen = new Set<string>();
+  const citations: CitationLink[] = [];
+  const steps = Array.isArray(interaction.steps) ? interaction.steps : [];
+
+  for (const step of steps) {
+    if (step && typeof step === "object" && (step as { type?: string }).type === "model_output") {
+      const content = (step as { content?: unknown[] }).content;
+      if (!Array.isArray(content)) continue;
+      for (const block of content) {
+        if (block && typeof block === "object" && (block as { type?: string }).type === "text") {
+          const annotations = (block as { annotations?: unknown[] }).annotations;
+          if (!Array.isArray(annotations)) continue;
+          for (const ann of annotations) {
+            if (
+              ann &&
+              typeof ann === "object" &&
+              (ann as { type?: string }).type === "url_citation" &&
+              typeof (ann as { url?: string }).url === "string"
+            ) {
+              const url = (ann as { url: string }).url;
+              if (!seen.has(url) && citations.length < 8) {
+                seen.add(url);
+                citations.push({
+                  url,
+                  title:
+                    typeof (ann as { title?: string }).title === "string" &&
+                    (ann as { title: string }).title.trim()
+                      ? (ann as { title: string }).title.trim()
+                      : url.replace(/^https?:\/\/(www\.)?/, "").split("/")[0],
+                });
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  return citations;
 }
 
 function buildContextSlice(
@@ -140,13 +220,13 @@ async function startServer() {
     const hasKey = Boolean(
       process.env.GEMINI_API_KEY && process.env.GEMINI_API_KEY !== "MY_GEMINI_API_KEY"
     );
-    res.json({ ok: true, geminiConfigured: hasKey, model: MODEL_ID });
+    res.json({ ok: true, geminiConfigured: hasKey, model: MODEL_ID, brand: "MentoraX" });
   });
 
   // 1. Document Ingestion (Text, PDF, or Image with Vision OCR + Topic Extraction)
   app.post("/api/ingest", async (req, res) => {
     try {
-      const { fileName, mimeType, textContent, base64Data, streamName } = req.body ?? {};
+      const { fileName, mimeType, textContent, base64Data, streamName, userProfile } = req.body ?? {};
       if (!textContent && !base64Data) {
         res.status(400).json({ error: "Provide textContent or base64Data to ingest a study source." });
         return;
@@ -171,7 +251,7 @@ async function startServer() {
         `Analyze this study document${fileName ? ` ("${fileName}")` : ""}${
           streamName ? ` in the ${streamName} stream` : ""
         }.\n` +
-        `1. Extract all readable text, headings, equations, labels, and diagram descriptions cleanly into "extractedText" (preserve technical precision; transcribe handwritten or scanned visuals faithfully if image/PDF).\n` +
+        `1. Extract all readable text, headings, equations, labels, and diagram descriptions cleanly into "extractedText".\n` +
         `2. Provide a crisp 2-3 sentence overview in "summary".\n` +
         `3. Identify between 5 and 10 distinct, concrete study topics in "topics" suitable for filtering tutoring, quizzes, and flashcards.\n` +
         `4. Suggest a concise document title in "title".`;
@@ -206,7 +286,8 @@ async function startServer() {
           model: MODEL_ID,
           input: inputBlocks as never,
           system_instruction:
-            "You are an expert academic archivist and visual OCR engine. Extract faithful, complete study text and well-structured topic labels strictly from the provided source.",
+            "You are MentoraX, an academic archivist and visual OCR engine. Extract faithful, complete study text and well-structured topic labels strictly from the provided source.\n" +
+            buildPersonalizationInstruction(userProfile),
           response_format: {
             type: "text",
             mime_type: "application/json",
@@ -244,66 +325,86 @@ async function startServer() {
     }
   });
 
-  // 2. Study Tutor Chat (Direct Answers or Socratic Coaching)
-  app.post("/api/tutor/chat", async (req, res) => {
+  // 2. Discover & Explain ANY Topic (No Notes Required — Grounded via Google Search + Syllabus Synthesis)
+  app.post("/api/topics/explore", async (req, res) => {
     try {
-      const {
-        question,
-        mode = "direct",
-        streamTitle = "General Study",
-        sourceText = "",
-        selectedTopics = [],
-        history = [],
-      } = req.body ?? {};
-
-      if (!question || !String(question).trim()) {
-        res.status(400).json({ error: "Please enter a question for your study mentor." });
+      const { query, streamName = "General Knowledge", userProfile } = req.body ?? {};
+      const topicQuery = String(query || "").trim();
+      if (!topicQuery) {
+        res.status(400).json({ error: "Enter any topic or concept you want MentoraX to find and explain." });
         return;
       }
 
       const ai = getAiClient();
-      const contextSlice = buildContextSlice(String(sourceText), Array.isArray(selectedTopics) ? selectedTopics : []);
-      const topicScope =
-        Array.isArray(selectedTopics) && selectedTopics.length > 0
-          ? `Active topic filter: ${selectedTopics.join(", ")}.`
-          : "No single topic filter active; draw from the full active study pack.";
+      const personalization = buildPersonalizationInstruction(userProfile);
 
-      const modeInstruction =
-        mode === "socratic"
-          ? "Socratic Coaching Mode: Do NOT immediately hand over the full final answer. Acknowledge what the student got right, surface the core intuition or principle, ask one sharp guiding question or small intermediate step, and offer a subtle hint."
-          : "Direct Clarity Mode: Give a crisp, step-by-step explanation grounded in the active study material, include equations or concrete examples where helpful, and highlight 1–2 key takeaways at the end.";
+      const syllabusSchema = {
+        type: "object",
+        properties: {
+          title: { type: "string" },
+          summary: { type: "string" },
+          topics: {
+            type: "array",
+            items: { type: "string" },
+          },
+          studyPackNotes: { type: "string" },
+        },
+        required: ["title", "summary", "topics", "studyPackNotes"],
+      };
 
-      const systemInstruction =
-        `You are Atelier Mentor, an insightful, encouraging academic tutor for ${streamTitle}.\n` +
-        `${modeInstruction}\n` +
-        `${topicScope}\n` +
-        `Ground your reasoning strictly in the provided study source whenever relevant; if a concept goes slightly beyond the source text, explicitly say so.\n\n` +
-        `ACTIVE STUDY CONTEXT:\n${contextSlice || "No document uploaded yet — teach clearly using foundational principles of " + streamTitle + "."}`;
+      const [groundedInteraction, structuredInteraction] = await Promise.all([
+        runWithRetry(() =>
+          ai.interactions.create({
+            model: MODEL_ID,
+            input:
+              `The learner wants to learn about: "${topicQuery}" (context: ${streamName}).\n` +
+              `Find authoritative information and deliver a clear, personalized Markdown explanation including:\n` +
+              `1. Intuitive Big Picture (why it matters)\n` +
+              `2. Core Mechanisms / Principles explained step by step\n` +
+              `3. Concrete Real-World Examples or Analogies\n` +
+              `4. Common Misconceptions & Key Takeaways`,
+            system_instruction:
+              `You are MentoraX, an adaptive AI tutor. The user has NOT provided notes, so research and explain this topic clearly from first principles and web search.\n${personalization}`,
+            tools: [{ type: "google_search" }],
+            store: false,
+          })
+        ),
+        runWithRetry(() =>
+          ai.interactions.create({
+            model: MODEL_ID,
+            input:
+              `Create a structured active-learning study pack for the topic "${topicQuery}" tailored to this learner.\n` +
+              `Include: a clean title, a 2-sentence summary, 6 to 8 structured subtopics in "topics", and rich reference notes (800-1400 words in Markdown with definitions, formulas/frameworks, examples, and key distinctions) in "studyPackNotes".`,
+            system_instruction:
+              `You are MentoraX creating a structured curriculum module without requiring uploaded notes.\n${personalization}`,
+            response_format: {
+              type: "text",
+              mime_type: "application/json",
+              schema: syllabusSchema,
+            },
+            store: false,
+          })
+        ),
+      ]);
 
-      const priorHistoryText = Array.isArray(history) && history.length > 0
-        ? history
-            .slice(-8)
-            .map((m: { role?: string; content?: string }) =>
-              `${m.role === "assistant" ? "Mentor" : "Student"}: ${String(m.content || "")}`
-            )
-            .join("\n\n")
-        : "";
+      const parsed = safeParseJson<{
+        title: string;
+        summary: string;
+        topics: string[];
+        studyPackNotes: string;
+      }>(structuredInteraction.output_text, "Failed to organize discovered topic");
 
-      const promptInput = priorHistoryText
-        ? `Previous conversation:\n${priorHistoryText}\n\nStudent's new message: ${String(question).trim()}`
-        : String(question).trim();
-
-      const interaction = await runWithRetry(() =>
-        ai.interactions.create({
-          model: MODEL_ID,
-          input: promptInput,
-          system_instruction: systemInstruction,
-          store: false,
-        })
-      );
+      const citations = extractUrlCitations(groundedInteraction as unknown as { steps?: unknown[] });
+      const explanation =
+        groundedInteraction.output_text?.trim() || parsed.studyPackNotes;
 
       res.json({
-        reply: interaction.output_text?.trim() || "I could not generate a response for that question.",
+        title: parsed.title || topicQuery,
+        summary: parsed.summary || "",
+        explanation,
+        extractedText: `${explanation}\n\n---\n\n${parsed.studyPackNotes || ""}`,
+        topics: Array.from(new Set((parsed.topics || []).map((t) => t.trim()).filter(Boolean))).slice(0, 10),
+        citations,
       });
     } catch (err) {
       const { status, message } = formatApiError(err);
@@ -311,43 +412,143 @@ async function startServer() {
     }
   });
 
-  // 3. Structured Study Guide Generator
+  // 3. ChatGPT-Style AI Tutor Chat (Works WITH OR WITHOUT Notes + Personalized + Optional Web Search Grounding)
+  app.post("/api/tutor/chat", async (req, res) => {
+    try {
+      const {
+        question,
+        mode = "direct",
+        streamTitle = "General Study",
+        sourceTitle = "",
+        sourceText = "",
+        hasUploadedNotes = false,
+        useWebSearch = true,
+        selectedTopics = [],
+        history = [],
+        userProfile,
+      } = req.body ?? {};
+
+      if (!question || !String(question).trim()) {
+        res.status(400).json({ error: "Please enter a question or message for MentoraX." });
+        return;
+      }
+
+      const ai = getAiClient();
+      const contextSlice = buildContextSlice(
+        String(sourceText),
+        Array.isArray(selectedTopics) ? selectedTopics : [],
+        14000
+      );
+      const topicScope =
+        Array.isArray(selectedTopics) && selectedTopics.length > 0
+          ? `Active topic focus: ${selectedTopics.join(", ")}.`
+          : "Open topic scope — answer freely across any subject requested by the learner.";
+
+      let modeInstruction =
+        "Direct Clarity Mode: Answer like an expert personal tutor (similar to ChatGPT, well-structured with Markdown headings, clear intuition, examples, equations/code if relevant, and 1-2 crisp next-step prompts).";
+      if (mode === "socratic") {
+        modeInstruction =
+          "Socratic Coaching Mode: Acknowledge what the student understands, explain just the key intuition or hint needed right now, and ask 1 sharp guiding question to help them reason to the next step.";
+      } else if (mode === "deep") {
+        modeInstruction =
+          "Deep Dive Mode: Provide a comprehensive, first-principles breakdown covering intuition, formal definitions/mechanics, edge cases, real-world analogies, and a self-check challenge.";
+      }
+
+      const personalization = buildPersonalizationInstruction(userProfile);
+
+      const sourceBlock = hasUploadedNotes && contextSlice
+        ? `UPLOADED USER STUDY NOTES ("${sourceTitle}"):\n${contextSlice}\n\nNote: Prioritize the user's uploaded notes when answering questions about them, and proactively search/explain missing concepts clearly if the notes are incomplete or the user asks a broader question.`
+        : contextSlice
+          ? `OPTIONAL STUDY CONTEXT (${sourceTitle || streamTitle}):\n${contextSlice}\n\nNote: Feel free to answer ANY question the user asks—even completely unrelated to these reference notes—and discover/explain new topics thoroughly.`
+          : "No notes uploaded. Discover, research, and explain any topic the learner asks clearly from first principles.";
+
+      const systemInstruction =
+        `You are MentoraX, a personalized, ChatGPT-class AI study companion and research mentor.\n` +
+        `${personalization}\n\n` +
+        `${modeInstruction}\n` +
+        `${topicScope}\n\n` +
+        `${sourceBlock}`;
+
+      const priorHistoryText =
+        Array.isArray(history) && history.length > 0
+          ? history
+              .slice(-10)
+              .map((m: { role?: string; content?: string }) =>
+                `${m.role === "assistant" ? "MentoraX" : "Learner"}: ${String(m.content || "")}`
+              )
+              .join("\n\n")
+          : "";
+
+      const promptInput = priorHistoryText
+        ? `Previous conversation:\n${priorHistoryText}\n\nLearner's new message: ${String(question).trim()}`
+        : String(question).trim();
+
+      const interaction = await runWithRetry(() =>
+        ai.interactions.create({
+          model: MODEL_ID,
+          input: promptInput,
+          system_instruction: systemInstruction,
+          ...(useWebSearch ? { tools: [{ type: "google_search" }] } : {}),
+          store: false,
+        })
+      );
+
+      const citations = useWebSearch
+        ? extractUrlCitations(interaction as unknown as { steps?: unknown[] })
+        : [];
+
+      res.json({
+        reply: interaction.output_text?.trim() || "I could not generate a response for that prompt.",
+        citations,
+      });
+    } catch (err) {
+      const { status, message } = formatApiError(err);
+      res.status(status).json({ error: message });
+    }
+  });
+
+  // 4. Personalized Structured Study Guide Generator (Works With Notes OR Any Topic)
   app.post("/api/study-guide", async (req, res) => {
     try {
       const {
         streamTitle = "Study Pack",
-        sourceTitle = "Active Notes",
+        sourceTitle = "Active Topic",
         sourceText = "",
         selectedTopics = [],
+        topicQuery = "",
+        userProfile,
       } = req.body ?? {};
 
       const ai = getAiClient();
-      const contextSlice = buildContextSlice(String(sourceText), Array.isArray(selectedTopics) ? selectedTopics : []);
-      if (!contextSlice) {
-        res.status(400).json({ error: "Load a study stream or upload notes before generating a study guide." });
-        return;
-      }
+      const contextSlice = buildContextSlice(
+        String(sourceText),
+        Array.isArray(selectedTopics) ? selectedTopics : []
+      );
+      const subjectLabel = String(topicQuery || "").trim() || sourceTitle || streamTitle;
+      const personalization = buildPersonalizationInstruction(userProfile);
 
       const topicLabel =
         Array.isArray(selectedTopics) && selectedTopics.length > 0
           ? selectedTopics.join(", ")
-          : "All topics in the source";
+          : subjectLabel;
 
       const interaction = await runWithRetry(() =>
         ai.interactions.create({
           model: MODEL_ID,
           input:
-            `Create a comprehensive, exam-ready Markdown study guide for "${sourceTitle}" (${streamTitle}).\n` +
+            `Create a comprehensive, personalized Markdown study guide for "${subjectLabel}" (${streamTitle}).\n` +
             `Focus scope: ${topicLabel}.\n\n` +
             `Include these sections:\n` +
-            `## Executive Summary\n` +
+            `## Personalized Overview\n` +
             `## Core Principles & Definitions\n` +
-            `## Worked Frameworks / Equations\n` +
+            `## Worked Frameworks / Examples\n` +
             `## Common Pitfalls & Misconceptions\n` +
             `## Rapid Self-Check Prompts\n\n` +
-            `SOURCE MATERIAL:\n${contextSlice}`,
+            (contextSlice
+              ? `REFERENCE MATERIAL:\n${contextSlice}`
+              : "No notes were uploaded—synthesize an authoritative, self-contained study guide from first principles."),
           system_instruction:
-            "You are an academic editor creating crisp, high-signal Markdown study guides. Use clean headings, bullet points, bold key terms, and exact definitions from the source.",
+            `You are MentoraX creating a high-signal Markdown study guide tailored strictly to the learner's needs.\n${personalization}`,
           store: false,
         })
       );
@@ -361,23 +562,26 @@ async function startServer() {
     }
   });
 
-  // 4. Adaptive MCQ Quiz Generator
+  // 5. Personalized Adaptive MCQ Quiz Generator (Works With Notes OR Any Topic)
   app.post("/api/quiz/generate", async (req, res) => {
     try {
       const {
         streamTitle = "Study Pack",
         sourceText = "",
         selectedTopics = [],
+        topicQuery = "",
         difficulty = "Medium",
         numQuestions = 5,
+        userProfile,
       } = req.body ?? {};
 
       const ai = getAiClient();
-      const contextSlice = buildContextSlice(String(sourceText), Array.isArray(selectedTopics) ? selectedTopics : []);
-      if (!contextSlice) {
-        res.status(400).json({ error: "Please select or upload study material first." });
-        return;
-      }
+      const contextSlice = buildContextSlice(
+        String(sourceText),
+        Array.isArray(selectedTopics) ? selectedTopics : []
+      );
+      const subjectLabel = String(topicQuery || "").trim() || streamTitle;
+      const personalization = buildPersonalizationInstruction(userProfile);
 
       const count = Math.min(10, Math.max(3, Number(numQuestions) || 5));
       const quizSchema = {
@@ -408,18 +612,20 @@ async function startServer() {
       const topicFocus =
         Array.isArray(selectedTopics) && selectedTopics.length > 0
           ? `Focus strictly on: ${selectedTopics.join(", ")}.`
-          : "Cover the core concepts across the document.";
+          : `Cover core concepts across ${subjectLabel}.`;
 
       const interaction = await runWithRetry(() =>
         ai.interactions.create({
           model: MODEL_ID,
           input:
-            `Generate exactly ${count} multiple-choice questions at ${difficulty} difficulty for ${streamTitle}.\n` +
+            `Generate exactly ${count} multiple-choice questions at ${difficulty} difficulty for ${subjectLabel}.\n` +
             `${topicFocus}\n` +
-            `Each question must have exactly 4 distinct answer options (no "A)" prefixes inside options, just clean choice text) and a zero-based correctIndex (0..3), plus a concise 2-sentence explanation.\n\n` +
-            `SOURCE MATERIAL:\n${contextSlice}`,
+            `Each question must have 4 distinct answer options (no "A)" prefixes inside options) and zero-based correctIndex (0..3), plus a personalized 2-sentence explanation.\n\n` +
+            (contextSlice
+              ? `SOURCE MATERIAL:\n${contextSlice}`
+              : `No notes uploaded — craft rigorous questions directly on ${subjectLabel}.`),
           system_instruction:
-            "You are a precision assessment author. Create unambiguous MCQs with plausible distractors and accurate explanations grounded in the source.",
+            `You are MentoraX crafting personalized assessment questions.\n${personalization}`,
           response_format: {
             type: "text",
             mime_type: "application/json",
@@ -442,7 +648,7 @@ async function startServer() {
 
       const cleaned = (parsed.questions || []).slice(0, count).map((q, idx) => ({
         id: q.id || `q-${idx + 1}`,
-        topic: q.topic || selectedTopics[0] || streamTitle,
+        topic: q.topic || selectedTopics[0] || subjectLabel,
         question: q.question,
         options: Array.isArray(q.options) ? q.options.slice(0, 4) : [],
         correctIndex:
@@ -459,10 +665,10 @@ async function startServer() {
     }
   });
 
-  // 5. Quiz Remediation for Missed Concepts
+  // 6. Personalized Quiz Remediation
   app.post("/api/quiz/remediate", async (req, res) => {
     try {
-      const { missedItems = [], sourceText = "", streamTitle = "Study Pack" } = req.body ?? {};
+      const { missedItems = [], sourceText = "", streamTitle = "Study Pack", userProfile } = req.body ?? {};
       if (!Array.isArray(missedItems) || missedItems.length === 0) {
         res.status(400).json({ error: "No missed questions provided for remediation." });
         return;
@@ -470,6 +676,7 @@ async function startServer() {
 
       const ai = getAiClient();
       const contextSlice = buildContextSlice(String(sourceText), [], 12000);
+      const personalization = buildPersonalizationInstruction(userProfile);
 
       const summaryList = missedItems
         .map(
@@ -482,13 +689,14 @@ async function startServer() {
         ai.interactions.create({
           model: MODEL_ID,
           input:
-            `A student missed these quiz items in ${streamTitle}. Provide targeted remediation in clear Markdown:\n` +
+            `A learner missed these quiz items in ${streamTitle}. Provide targeted, personalized remediation in clear Markdown:\n` +
             `- Diagnose why the chosen distractor was tempting\n` +
-            `- Rebuild the underlying mental model simply\n` +
+            `- Rebuild the underlying mental model using their preferred learning style\n` +
             `- End with 1 quick verification check question per missed concept.\n\n` +
-            `MISSED ITEMS:\n${summaryList}\n\nSOURCE CONTEXT:\n${contextSlice}`,
+            `MISSED ITEMS:\n${summaryList}` +
+            (contextSlice ? `\n\nREFERENCE CONTEXT:\n${contextSlice}` : ""),
           system_instruction:
-            "You are a supportive academic coach turning quiz mistakes into durable intuition.",
+            `You are MentoraX turning quiz mistakes into durable intuition.\n${personalization}`,
           store: false,
         })
       );
@@ -502,22 +710,25 @@ async function startServer() {
     }
   });
 
-  // 6. Flashcards Generator
+  // 7. Personalized Flashcards Generator (Works With Notes OR Any Topic)
   app.post("/api/flashcards/generate", async (req, res) => {
     try {
       const {
         streamTitle = "Study Pack",
         sourceText = "",
         selectedTopics = [],
+        topicQuery = "",
         count = 10,
+        userProfile,
       } = req.body ?? {};
 
       const ai = getAiClient();
-      const contextSlice = buildContextSlice(String(sourceText), Array.isArray(selectedTopics) ? selectedTopics : []);
-      if (!contextSlice) {
-        res.status(400).json({ error: "Please load or upload study material first." });
-        return;
-      }
+      const contextSlice = buildContextSlice(
+        String(sourceText),
+        Array.isArray(selectedTopics) ? selectedTopics : []
+      );
+      const subjectLabel = String(topicQuery || "").trim() || streamTitle;
+      const personalization = buildPersonalizationInstruction(userProfile);
 
       const cardCount = Math.min(15, Math.max(8, Number(count) || 10));
       const flashcardSchema = {
@@ -544,18 +755,20 @@ async function startServer() {
       const topicFocus =
         Array.isArray(selectedTopics) && selectedTopics.length > 0
           ? `Prioritize topics: ${selectedTopics.join(", ")}.`
-          : "Distribute cards evenly across the key concepts.";
+          : `Distribute cards evenly across key concepts of ${subjectLabel}.`;
 
       const interaction = await runWithRetry(() =>
         ai.interactions.create({
           model: MODEL_ID,
           input:
-            `Create ${cardCount} active-recall flashcards for ${streamTitle}.\n` +
+            `Create ${cardCount} active-recall flashcards for ${subjectLabel}.\n` +
             `${topicFocus}\n` +
-            `Front: crisp question or concept prompt. Back: concise, accurate answer (1–3 sentences). Hint: short memory cue without giving away the answer.\n\n` +
-            `SOURCE MATERIAL:\n${contextSlice}`,
+            `Front: crisp question or concept prompt. Back: concise, accurate answer tailored to the learner (1–3 sentences). Hint: short memory cue without spoiling the answer.\n\n` +
+            (contextSlice
+              ? `SOURCE MATERIAL:\n${contextSlice}`
+              : `No notes uploaded — design cards directly from first-principles mastery of ${subjectLabel}.`),
           system_instruction:
-            "You are an expert spaced-repetition card designer. Craft atomic, high-yield flashcards.",
+            `You are MentoraX crafting spaced-repetition flashcards.\n${personalization}`,
           response_format: {
             type: "text",
             mime_type: "application/json",
@@ -572,7 +785,7 @@ async function startServer() {
       res.json({
         cards: (parsed.cards || []).slice(0, cardCount).map((c, idx) => ({
           id: c.id || `fc-${idx + 1}`,
-          topic: c.topic || selectedTopics[0] || streamTitle,
+          topic: c.topic || selectedTopics[0] || subjectLabel,
           front: c.front,
           back: c.back,
           hint: c.hint || "",
@@ -584,7 +797,7 @@ async function startServer() {
     }
   });
 
-  // 7. Oral Voice Assessment Evaluator
+  // 8. Personalized Oral Voice Assessment Evaluator
   app.post("/api/voice/evaluate", async (req, res) => {
     try {
       const {
@@ -592,14 +805,16 @@ async function startServer() {
         transcript,
         streamTitle = "Study Stream",
         sourceText = "",
+        userProfile,
       } = req.body ?? {};
 
       if (!transcript || !String(transcript).trim()) {
-        res.status(400).json({ error: "Speak or type your oral explanation before submitting for mentor evaluation." });
+        res.status(400).json({ error: "Speak or type your oral explanation before submitting for MentoraX evaluation." });
         return;
       }
 
       const ai = getAiClient();
+      const personalization = buildPersonalizationInstruction(userProfile);
       const evalSchema = {
         type: "object",
         properties: {
@@ -625,17 +840,17 @@ async function startServer() {
         ai.interactions.create({
           model: MODEL_ID,
           input:
-            `Evaluate the student's spoken answer for the ${streamTitle} oral assessment.\n\n` +
+            `Evaluate the learner's spoken answer for the ${streamTitle} oral assessment.\n\n` +
             `PROMPT QUESTION:\n${String(promptQuestion || "")}\n\n` +
-            `STUDENT SPOKEN TRANSCRIPT:\n${String(transcript).trim()}\n\n` +
+            `LEARNER SPOKEN TRANSCRIPT:\n${String(transcript).trim()}\n\n` +
             (contextSlice ? `REFERENCE NOTES:\n${contextSlice}\n\n` : "") +
             `Grade against 3 rubric criteria:\n` +
             `1. definedPrinciple: Did they define or explain the core principle accurately?\n` +
             `2. connectedExample: Did they connect it to a concrete or real-world example?\n` +
             `3. summarizedTakeaway: Did they close with or articulate a crisp core takeaway?\n` +
-            `Provide encouraging, specific coaching feedback in "feedback" (2-4 sentences) and one sharp next-question challenge in "followUpPrompt".`,
+            `Provide encouraging, personalized coaching feedback in "feedback" (2-4 sentences) and one tailored next challenge in "followUpPrompt".`,
           system_instruction:
-            "You are Atelier Mentor conducting a supportive yet rigorous oral examination.",
+            `You are MentoraX conducting an encouraging yet rigorous oral examination.\n${personalization}`,
           response_format: {
             type: "text",
             mime_type: "application/json",
@@ -683,7 +898,7 @@ async function startServer() {
 
   const port = Number(process.env.PORT) || 3000;
   app.listen(port, "0.0.0.0", () => {
-    console.log(`Atelier Mentor server running at http://0.0.0.0:${port}`);
+    console.log(`MentoraX server running at http://0.0.0.0:${port}`);
   });
 }
 

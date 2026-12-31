@@ -1,15 +1,16 @@
 import React, { useEffect, useRef, useState } from "react";
 import { STREAM_LIST, STREAMS } from "../data/streams";
-import { StreamId, VoiceEvaluation } from "../types/study";
+import { StreamId, UserProfile, VoiceEvaluation } from "../types/study";
 
 interface VoiceAssessmentViewProps {
   activeStream: StreamId;
   sourceText: string;
+  userProfile: UserProfile;
   bookmarkedPrompts: string[];
   onToggleBookmark: (prompt: string) => void;
   onChangeStream: (stream: StreamId) => void;
   onBack: () => void;
-  onRecordHistory: (title: string, meta: string) => void;
+  onRecordHistory: (title: string, meta: string, durationMinutes?: number) => void;
 }
 
 interface SpeechRecognitionInstance {
@@ -32,6 +33,7 @@ const EXTRA_HINTS = [
 export const VoiceAssessmentView: React.FC<VoiceAssessmentViewProps> = ({
   activeStream,
   sourceText,
+  userProfile,
   bookmarkedPrompts,
   onToggleBookmark,
   onChangeStream,
@@ -54,6 +56,7 @@ export const VoiceAssessmentView: React.FC<VoiceAssessmentViewProps> = ({
   const [speakFeedback, setSpeakFeedback] = useState(false);
 
   const recognitionRef = useRef<SpeechRecognitionInstance | null>(null);
+  const drillStartRef = useRef<number>(Date.now());
 
   useEffect(() => {
     const win = window as unknown as {
@@ -184,6 +187,7 @@ export const VoiceAssessmentView: React.FC<VoiceAssessmentViewProps> = ({
           transcript: transcript.trim(),
           streamTitle: stream.name,
           sourceText,
+          userProfile,
         }),
       });
       const data = await res.json();
@@ -199,10 +203,16 @@ export const VoiceAssessmentView: React.FC<VoiceAssessmentViewProps> = ({
         evalResult.summarizedTakeaway,
       ].filter(Boolean).length;
 
+      const elapsedMins = Math.max(
+        5,
+        Math.round((Date.now() - drillStartRef.current) / 60000)
+      );
       onRecordHistory(
         `${stream.shortName} oral check (${passed}/3)`,
-        `${new Date().toLocaleDateString("en-GB", { day: "2-digit", month: "short" })} · Voice Drill`
+        `${new Date().toLocaleDateString("en-GB", { day: "2-digit", month: "short" })} · Voice Drill`,
+        elapsedMins
       );
+      drillStartRef.current = Date.now();
 
       if (speakFeedback && "speechSynthesis" in window) {
         window.speechSynthesis.cancel();
@@ -262,7 +272,7 @@ export const VoiceAssessmentView: React.FC<VoiceAssessmentViewProps> = ({
                 Voice Assessment
               </span>
               <span className="font-headline text-lg font-bold text-light-on-surface dark:text-dark-on-surface truncate">
-                Atelier Oral Mentor
+                MentoraX Oral Coach
               </span>
             </div>
           </div>
@@ -453,7 +463,7 @@ export const VoiceAssessmentView: React.FC<VoiceAssessmentViewProps> = ({
               <div className="w-full mt-6 rounded-xl bg-light-surface-container-lowest dark:bg-dark-surface-container border border-light-outline-variant dark:border-dark-outline-variant p-5 text-left space-y-3">
                 <div className="flex items-center justify-between gap-2">
                   <span className="font-title text-sm font-bold text-light-on-surface dark:text-dark-on-surface">
-                    Mentor Oral Feedback
+                    MentoraX Oral Feedback
                   </span>
                   <span className="font-mono text-xs font-semibold text-deep-mocha dark:text-dark-primary tabular-nums">
                     {evaluation.scoreLabel}

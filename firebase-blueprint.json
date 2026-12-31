@@ -1,0 +1,152 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Personalized MentoraX learner profile and preferences (non-PII).",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "photoURL": { "type": "string", "maxLength": 500 },
+        "learningLevel": {
+          "type": "string",
+          "enum": ["High School", "Undergraduate", "Graduate", "Self-Learner", "Competitive Exam"]
+        },
+        "preferredStyle": {
+          "type": "string",
+          "enum": ["Step-by-Step", "Visual & Analogies", "Concise & Exam-Focused", "Socratic Coaching", "Deep Academic"]
+        },
+        "explanationDepth": {
+          "type": "string",
+          "enum": ["Quick Intuitive", "Balanced", "Rigorous & Mathematical"]
+        },
+        "primaryGoal": { "type": "string", "maxLength": 240 },
+        "preferredStream": {
+          "type": "string",
+          "enum": ["science", "commerce", "coding", "humanities"]
+        },
+        "interests": {
+          "type": "array",
+          "description": "Bounded list of up to 10 personal learning interests."
+        },
+        "customInstructions": { "type": "string", "maxLength": 600 },
+        "streakDays": { "type": "integer" },
+        "totalSessions": { "type": "integer" },
+        "quizzesCompleted": { "type": "integer" },
+        "avgQuizScore": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "uid",
+        "displayName",
+        "learningLevel",
+        "preferredStyle",
+        "explanationDepth",
+        "preferredStream",
+        "streakDays",
+        "totalSessions",
+        "quizzesCompleted",
+        "avgQuizScore",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "UserPrivateAccount": {
+      "title": "UserPrivateAccount",
+      "description": "Isolated PII account record containing user email.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "email": { "type": "string", "format": "email", "maxLength": 200 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "email", "createdAt", "updatedAt"]
+    },
+    "ChatThread": {
+      "title": "ChatThread",
+      "description": "Persistent ChatGPT-style mentor conversation thread.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "title": { "type": "string", "minLength": 1, "maxLength": 140 },
+        "streamId": { "type": "string", "enum": ["science", "commerce", "coding", "humanities"] },
+        "topicScope": { "type": "string", "maxLength": 200 },
+        "useWebSearch": { "type": "boolean" },
+        "messageCount": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "title", "streamId", "useWebSearch", "messageCount", "createdAt", "updatedAt"]
+    },
+    "ChatMessage": {
+      "title": "ChatMessage",
+      "description": "Individual message turn inside a ChatThread.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "role": { "type": "string", "enum": ["user", "assistant"] },
+        "content": { "type": "string", "minLength": 1, "maxLength": 40000 },
+        "mode": { "type": "string", "enum": ["direct", "socratic", "deep"] },
+        "citations": { "type": "array" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "role", "content", "mode", "createdAt"]
+    },
+    "StudyHistoryEntry": {
+      "title": "StudyHistoryEntry",
+      "description": "User learning activity record (quiz, guide, flashcards, voice drill, topic search).",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "title": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "streamId": { "type": "string", "enum": ["science", "commerce", "coding", "humanities"] },
+        "kind": { "type": "string", "enum": ["voice", "tutor", "quiz", "guide", "flashcards", "document", "topic"] },
+        "meta": { "type": "string", "maxLength": 160 },
+        "scorePct": { "type": "number" },
+        "durationMinutes": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "title", "streamId", "kind", "meta", "createdAt"]
+    },
+    "PromptBookmark": {
+      "title": "PromptBookmark",
+      "description": "Saved oral or study prompt.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "promptText": { "type": "string", "minLength": 1, "maxLength": 500 },
+        "streamId": { "type": "string", "enum": ["science", "commerce", "coding", "humanities"] },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "promptText", "streamId", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "User personalization preferences and study metrics."
+    },
+    "/users/{userId}/private/{docId}": {
+      "schema": { "$ref": "#/entities/UserPrivateAccount" },
+      "description": "Split private PII document storing user email."
+    },
+    "/users/{userId}/chats/{chatId}": {
+      "schema": { "$ref": "#/entities/ChatThread" },
+      "description": "Saved ChatGPT-style conversation threads per user."
+    },
+    "/users/{userId}/chats/{chatId}/messages/{messageId}": {
+      "schema": { "$ref": "#/entities/ChatMessage" },
+      "description": "Messages inside a user's conversation thread."
+    },
+    "/users/{userId}/studyHistory/{entryId}": {
+      "schema": { "$ref": "#/entities/StudyHistoryEntry" },
+      "description": "Completed quizzes, oral drills, guides, and topic explorations."
+    },
+    "/users/{userId}/bookmarks/{bookmarkId}": {
+      "schema": { "$ref": "#/entities/PromptBookmark" },
+      "description": "Bookmarked study and oral prompts."
+    }
+  }
+}

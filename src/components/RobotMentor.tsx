@@ -86,7 +86,7 @@ export const RobotMentor: React.FC<RobotMentorProps> = ({
               {variant === "voice" ? "graphic_eq" : "smart_toy"}
             </span>
             <span className="font-label text-xs font-semibold text-light-on-surface-variant">
-              Atelier Mentor
+              MentoraX
             </span>
           </div>
         )}
